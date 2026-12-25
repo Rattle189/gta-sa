@@ -169,21 +169,31 @@ FN(k_GetCommandLineA) { static char *s; if (!s) s = lstrdup(loader_cmdline()); r
 FN(k_GetStartupInfoA) { memset(P(a[0]), 0, 68); *(uint32_t *)P(a[0]) = 68; return 0; }
 /* Libraries we provide ourselves get a token handle; their functions come from the import table. */
 /* dpnhpast is only probed for presence by the game's DirectX version check */
-static const char *const modules[] = { "ddraw", "dinput", "dinput8", "d3d8", "d3d9", "dsound", "dpnhpast", "user32", "kernel32" };
+static const char *const modules[] = { "ddraw", "dinput", "dinput8", "d3d8", "d3d9", "dsound", "dpnhpast", "steam_api", "user32", "kernel32" };
+#define STEAM_MOD 7
 #define NMOD (int)(sizeof modules / sizeof *modules)
 static uint32_t module_handle(const char *name, int loadable)
 {
     char base[64]; snprintf(base, sizeof base, "%s", name);
     char *dot = strrchr(base, '.'); if (dot && !strcasecmp(dot, ".dll")) *dot = 0;
+    /* steam_api.dll is asked for by its whole path in a plugin's folder; it exists only when the Linux Steam library does */
+    const char *leaf = strrchr(name, '\\'); if (!leaf) leaf = strrchr(name, '/');
+    if (leaf && !strcasecmp(leaf + 1, "steam_api.dll") && steam_bridge_available()) {
+        steam_bridge_handle(0x7f000000u + (STEAM_MOD << 16));
+        return 0x7f000000u + (STEAM_MOD << 16);
+    }
     for (int i = 0; i < NMOD - (loadable ? 2 : 0); i++)
-        if (!strcasecmp(base, modules[i])) return 0x7f000000u + (i << 16);
+        if (!strcasecmp(base, modules[i])) {
+            if (i == STEAM_MOD) { if (!steam_bridge_available()) return 0; steam_bridge_handle(0x7f000000u + (i << 16)); }
+            return 0x7f000000u + (i << 16);
+        }
     return 0;
 }
 FN(k_GetModuleHandleA)
 {
     if (!a[0]) return image_base;
     uint32_t h = module_handle(P(a[0]), 0);
-    if (h >= 0x7f070000u) return h;
+    if (h >= 0x7f080000u) return h;
     if ((h = module_find(P(a[0])))) return h;
     char base[64]; snprintf(base, sizeof base, "%s", (char *)P(a[0]));
     return !strcasecmp(base, "gta_sa.exe") || !strcasecmp(base, "gta_sa") ? image_base : 0;
@@ -520,7 +530,10 @@ FN(k_GetFileSize) { struct handle *h = get_handle(a[0], H_FILE); struct stat st;
                     if (a[1]) *(uint32_t *)P(a[1]) = st.st_size >> 32;
                     return (uint32_t)st.st_size; }
 FN(k_GetFileAttributesA) { char path[PATH_MAX * 2]; struct stat st; host_path(P(a[0]), path);
-                           if (stat(path, &st)) { set_err(2); return INVALID; }
+                           if (stat(path, &st)) {
+                               const char *n = P(a[0]); size_t len = strlen(n);     /* the Steam library a plugin looks for in its folder is ours */
+                               if (len >= 13 && !strcasecmp(n + len - 13, "steam_api.dll") && steam_bridge_available()) return 0x80;
+                               set_err(2); return INVALID; }
                            return S_ISDIR(st.st_mode) ? 0x10 : 0x80; }
 FN(k_GetCurrentDirectoryA) {                 /* report the current directory as a Windows path */
     char buf[PATH_MAX]; init_dirs();

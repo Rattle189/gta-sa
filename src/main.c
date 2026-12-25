@@ -127,7 +127,7 @@ static const struct { const struct import_def *defs; const int *count; } def_tab
     { gdi_defs, &gdi_def_count },                           /* first: replaces the older GDI placeholders */
     { compat_defs, &compat_def_count },                     /* before the older tables, whose placeholders it replaces */
     { import_defs, &import_def_count }, { extra_defs, &extra_def_count }, { bass_defs, &bass_def_count },
-    { ucrt_defs, &ucrt_def_count }, { net_defs, &net_def_count },
+    { ucrt_defs, &ucrt_def_count }, { net_defs, &net_def_count }, { steam_defs, &steam_def_count },
 };
 static const char *def_dll(const char *dll) { return !strncasecmp(dll, "api-ms-win-crt-", 15) ? "ucrt" : dll; }
 static const struct import_def *find_def(const char *dll, const char *name)
