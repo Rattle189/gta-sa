@@ -4,6 +4,8 @@
 #define _GNU_SOURCE
 #include "loader.h"
 #include <sys/auxv.h>
+#include <sys/uio.h>
+#include <time.h>
 #include <sys/time.h>
 #include <dlfcn.h>
 #include <asm/ldt.h>
@@ -198,6 +200,7 @@ void loader_frame_tick(void)
  * there, so another version of the game, or a limit adjuster that got there first, is left alone.
  * SA_STOCK_LIMITS=1 keeps the game's own sizes. */
 static int reference_records = 3000;
+static time_t start_time;
 static void raise_game_limits(void)
 {
     static const struct { uint32_t at, was, now; const char *what; } limits[] = {
@@ -418,6 +421,42 @@ void guest_thread_run(void (*fn)(void *), void *arg, size_t stack_size)
     run_on_stack(stack + stack_size - 64, thread_tramp);
 }
 
+/* More for a crash report: where each address belongs, what the registers point at, and how full the game's tables are.
+ * Memory is read through the kernel, so a wild pointer gives "unreadable" and not a second crash. */
+static int safe_read(uint32_t at, void *out, size_t n)
+{
+    struct iovec l = { out, n }, r = { (void *)(uintptr_t)at, n };
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+static void where(const char *label, uint32_t a)
+{
+    uint32_t off = 0; const char *m = module_containing(a, &off);
+    if (m) fprintf(stderr, "[sa]   %s %08x is %s+%#x\n", label, a, m, off);
+    else if (a >= image_base && a < image_base + image_size) fprintf(stderr, "[sa]   %s %08x is in the game\n", label, a);
+}
+static int free_references(void);
+static void crash_details(greg_t *g, uint32_t *sp)
+{
+    static const struct { int reg; const char *name; } regs[] = { { REG_RAX, "eax" }, { REG_RCX, "ecx" }, { REG_RDX, "edx" }, { REG_RSI, "esi" }, { REG_RDI, "edi" }, { REG_RBP, "ebp" } };
+    where("ip", (uint32_t)g[REG_RIP]);
+    for (int i = 0; i < 48; i++) { uint32_t v; if (!safe_read((uint32_t)(uintptr_t)(sp + i), &v, 4)) break; if (v >= 0x401000) { char l[16]; snprintf(l, sizeof l, "stack+%d", i * 4); where(l, v); } }
+    for (size_t i = 0; i < sizeof regs / sizeof regs[0]; i++) {
+        uint32_t a = (uint32_t)g[regs[i].reg], w[8];
+        if (a < 0x10000) continue;
+        if (!safe_read(a, w, sizeof w)) { fprintf(stderr, "[sa]   %s points at unreadable memory\n", regs[i].name); continue; }
+        fprintf(stderr, "[sa]   at %s: %08x %08x %08x %08x %08x %08x %08x %08x\n", regs[i].name, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
+    if (image_base != 0x400000) return;
+    static const struct { uint32_t at; const char *name; } pools[] = { { 0xB74490, "peds" }, { 0xB74494, "vehicles" }, { 0xB7449C, "objects" }, { 0xB744A8, "tasks" }, { 0xB744AC, "events" }, { 0xB744C0, "ped minds" } };
+    fprintf(stderr, "[sa]   in use:");
+    for (size_t i = 0; i < sizeof pools / sizeof pools[0]; i++) {
+        uint32_t pool, q[3]; int8_t flags[4096]; uint32_t used = 0;
+        if (!safe_read(pools[i].at, &pool, 4) || !safe_read(pool, q, 12) || q[2] > sizeof flags || !safe_read(q[1], flags, q[2])) continue;
+        for (uint32_t k = 0; k < q[2]; k++) used += flags[k] >= 0;
+        fprintf(stderr, " %s %u/%u,", pools[i].name, used, q[2]);
+    }
+    fprintf(stderr, " reference records free %d; %llu s since start\n", free_references(), (unsigned long long)(time(NULL) - start_time));
+}
 static void on_fault(int sig, siginfo_t *si, void *uc_)
 {
     /* FS may still be the guest selector, whose base is the TEB: restore the host TLS base first. */
@@ -437,6 +476,7 @@ static void on_fault(int sig, siginfo_t *si, void *uc_)
         fprintf(stderr, "[sa] stack:");
         for (int i = 0; i < 12; i++) fprintf(stderr, " %08x", sp[i]);
         fputc('\n', stderr);
+        crash_details(g, sp);
     }
     _exit(128 + sig);
 }
@@ -623,6 +663,7 @@ static int number_arg(int argc, char **argv, int *i, const char *self)
 
 int main(int argc, char **argv)
 {
+    start_time = time(NULL);
     trace = getenv("SA_TRACE") != NULL;
     if (getenv("SA_STOCK_TRAFFIC")) traffic_variety = 0;
     saved_argv = argv;
