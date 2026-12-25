@@ -211,23 +211,31 @@ static void build_modes()
                                    {1440,900}, {1680,1050} };
     std::vector<Size> base(common, common + sizeof common / sizeof *common);
     list16 = list32 = base;
+    /* Widescreen sizes, which the game only accepts with a widescreen fix, and the screen's own size. They come
+     * after the others and only in the 32-bit list, so that every older position keeps its meaning. */
+    static const Size wide[] = { {1280,720}, {1366,768}, {1600,900}, {1920,1080}, {1920,1200}, {2560,1080}, {2560,1440}, {3440,1440}, {3840,2160} };
+    for (const Size &sz : wide) list32.push_back(sz);
+    if (const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay())) {
+        bool have = false; for (const Size &sz : list32) if ((int)sz.w == dm->w && (int)sz.h == dm->h) have = true;
+        if (!have && dm->w >= 640 && dm->h >= 480) list32.push_back({ (UINT)dm->w, (UINT)dm->h });
+    }
     char path[PATH_MAX]; loader_state_path(path, sizeof path, "video-mode");
     if (known_pos < 0) if (FILE *f = fopen(path, "r")) { if (fscanf(f, "%d", &known_pos) != 1) known_pos = -1; fclose(f); }
     if (!opt.width && !opt.depth) return;
 
-    size_t n = base.size();
+    size_t n = base.size(), n32 = list32.size();
     int k = known_pos - 1;                                  /* index into the two lists laid end to end */
-    if (k < 0 || k >= (int)(2 * n)) return;                 /* not known yet: create_device finds out */
+    if (k < 0 || k >= (int)(n + n32)) return;               /* not known yet: create_device finds out */
     plain_layout = false;
     int depth = opt.depth ? opt.depth : k < (int)n ? 16 : 32;
-    Size want = opt.width ? Size{ (UINT)opt.width, (UINT)opt.height } : base[k % n];
+    Size want = opt.width ? Size{ (UINT)opt.width, (UINT)opt.height } : k < (int)n ? list16[k] : list32[k - n];
     if (depth == 32 && k < (int)n) { list16.clear(); place(list32, k, want); }          /* 32-bit modes move up */
     else if (depth == 16 && k >= (int)n) {
-        for (size_t i = 0; i < n; i++) list16.push_back({ 16 + (UINT)i, 8 });            /* filler the game ignores */
+        for (size_t i = list16.size(); i <= (size_t)k; i++) list16.push_back({ 16 + (UINT)i, 8 });   /* filler the game ignores */
         place(list16, k, want);
         list32.assign(1, { 800, 600 });
     }
-    else place(depth == 16 ? list16 : list32, k % n, want);
+    else place(depth == 16 ? list16 : list32, depth == 16 ? k : k - n, want);
 }
 static int mode_position(UINT w, UINT h, int depth)
 {

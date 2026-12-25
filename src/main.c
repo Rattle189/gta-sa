@@ -683,7 +683,7 @@ void profile_report(void)
     nsamp = 0;
 }
 
-struct options opt;
+struct options opt = { .fullscreen = 1 };                    /* borderless fullscreen unless -windowed or -exclusive */
 static char **saved_argv;
 void loader_restart(void)
 {
@@ -738,12 +738,15 @@ static void usage(const char *self, int code)
         "\n"
         "  --game PATH          remember where the game is, for later starts without a path\n"
         "  --licenses           show the licences of the libraries packed into this program\n"
-        "  -fullscreen          fill the screen (borderless; the display mode is not changed)\n"
+        "  -fullscreen          fill the screen without changing its mode (borderless; the default).\n"
+        "                       The game's picture is stretched to the screen.\n"
+        "  -exclusive           fullscreen that switches the screen to the game's resolution, as old\n"
+        "                       games did (on Wayland the desktop scales the picture instead)\n"
         "  -opengl              draw with the loader's own OpenGL 3.3 renderer instead of DXVK (unfinished;\n"
         "                       used by itself when the graphics card has no Vulkan that DXVK accepts)\n"
         "  -fps N               hold the game to N frames per second, evenly paced (its physics\n"
         "                       misbehave at high frame rates; 60 is a good value)\n"
-        "  -windowed            run in a window (default)\n"
+        "  -windowed            run in a window of the game's resolution\n"
         "  -width N, -w N       resolution for this run, together with -height\n"
         "  -height N, -h N\n"
         "  -colormode 16|32     colour depth for this run\n"
@@ -761,10 +764,10 @@ static void usage(const char *self, int code)
         "  --help, -help, /?    this text (quote '/?' in a shell)\n"
         "\n"
         "Options may be written with one or two dashes and may come before or after the path.\n"
-        "Without them the game uses the resolution chosen in its own display options.\n"
-        "San Andreas 1.0 itself only accepts 4:3, 5:4, 5:3 and 16:10 sizes (1280x960, 1280x1024,\n"
-        "1280x800, 1680x1050 ...); with any other it falls back to 800x600. With -fullscreen the\n"
-        "picture is stretched to the screen.\n"
+        "Without -width and -height the game uses the resolution chosen in its own display options,\n"
+        "whose list also holds widescreen sizes and the screen's own. San Andreas 1.0 itself only\n"
+        "accepts 4:3, 5:4, 5:3 and 16:10 sizes (1280x960, 1280x1024, 1280x800, 1680x1050 ...) and\n"
+        "falls back to 800x600 with any other; a widescreen fix plugin lifts that.\n"
         "Settings and saves are kept in ~/.local/share/sa-loader.\n"
         "\n"
         "With thanks to Amelia, who tests everything first and breaks it best.\n", self);
@@ -797,7 +800,8 @@ int main(int argc, char **argv)
         o += o[1] == '-' ? 2 : 1;
         if (!strcmp(o, "help") || !strcmp(o, "?")) usage(argv[0], 0);
         else if (!strcmp(o, "h") && (i + 1 >= argc || argv[i + 1][0] < '0' || argv[i + 1][0] > '9')) usage(argv[0], 0);   /* -h alone asks for help */
-        else if (!strcmp(o, "fullscreen")) opt.fullscreen = 1;
+        else if (!strcmp(o, "fullscreen") || !strcmp(o, "borderless")) opt.fullscreen = 1;
+        else if (!strcmp(o, "exclusive")) opt.fullscreen = 2;
         else if (!strcmp(o, "windowed")) opt.fullscreen = 0;
         else if (!strcmp(o, "opengl")) opt.opengl = 1;
         else if (!strcmp(o, "vulkan")) opt.opengl = 0;

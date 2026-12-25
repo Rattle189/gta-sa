@@ -46,7 +46,15 @@ void user_set_client_size(uint32_t hwnd, int w, int h)
     wn->w = w; wn->h = h; wn->x = wn->y = 0;
     /* With -fullscreen the SDL window covers the screen while the game keeps seeing its own size. */
     if (wn->sdl) {
-        if (opt.fullscreen) SDL_SetWindowFullscreen(wn->sdl, true); else SDL_SetWindowSize(wn->sdl, w, h);
+        if (opt.fullscreen == 2) {                           /* -exclusive: the screen itself is switched to the closest mode it has */
+            SDL_DisplayMode mode;
+            if (SDL_GetClosestFullscreenDisplayMode(SDL_GetDisplayForWindow(wn->sdl), w, h, 0.0f, true, &mode)) {
+                SDL_SetWindowFullscreenMode(wn->sdl, &mode);
+                LOG("exclusive fullscreen: the screen is asked for %dx%d at %.0f Hz", mode.w, mode.h, mode.refresh_rate);
+            } else LOG("exclusive fullscreen: the screen offers no mode near %dx%d (%s); staying borderless", w, h, SDL_GetError());
+            SDL_SetWindowFullscreen(wn->sdl, true);
+        }
+        else if (opt.fullscreen) SDL_SetWindowFullscreen(wn->sdl, true); else SDL_SetWindowSize(wn->sdl, w, h);
         SDL_ShowWindow(wn->sdl); SDL_SyncWindow(wn->sdl);
     }
 }
