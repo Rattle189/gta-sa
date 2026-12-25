@@ -6,11 +6,21 @@ LIBS ?= -lSDL3 -lvorbisfile $(shell pkg-config --libs freetype2 fontconfig)
 CFLAGS = $(shell pkg-config --cflags $(PKG_DEPS)) -O2 -g -march=x86-64 -mtune=generic -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-stack-protector -pthread
 OBJ = build/main.o build/lowmem.o build/module.o build/winx.o build/bass.o build/ucrt.o build/net.o build/gdi.o build/compat.o build/gl9.o build/steam.o build/win32.o build/sync.o build/user.o build/com.o build/dx.o build/dsound.o build/vorbis.o build/dx9.o build/thunk.o
 
-all: sa-loader gta_sa_x86_64
+all: sa-loader gta_sa_x86_64 gta_sa
 
 gta_sa_x86_64: src/launcher.c
 	$(CC) -O2 -Wall -march=x86-64 -mtune=generic -o $@ $<
 	-objcopy --remove-section=.note.gnu.property $@
+
+# One file to carry around: the loader with the three DXVK libraries and their licence notices inside.
+gta_sa: $(OBJ) build/bundle.o
+	$(CXX) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) build/bundle.o $(LIBS) -ldl -lm
+	-objcopy --remove-section=.note.gnu.property $@
+build/notices.txt: tools/NOTICES.txt
+	@mkdir -p build
+	cat tools/NOTICES.txt third_party/dxvk-native-3.1.1/usr/include/dxvk/README.md third_party/dxvk-native-3.1.1/usr/include/dxvk/COPYING.MinGW-w64.txt > $@
+build/bundle.o: src/bundle.S build/notices.txt
+	$(CC) -c -o $@ $<
 
 sa-loader: $(OBJ)
 	$(CXX) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(LIBS) -ldl -lm

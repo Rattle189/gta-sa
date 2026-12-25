@@ -29,4 +29,5 @@ fi
 make clean
 make -j"$(nproc)"
 echo
-echo "Built ./sa-loader (shared libraries). Run it with: ./sa-loader /path/to/gta_sa.exe"
+echo "Built ./gta_sa: one file with the loader and the DXVK libraries inside (other libraries come from the system)."
+echo "Run it with: ./gta_sa /path/to/the/game/folder   (./gta_sa --licenses shows the packed libraries' licences)"

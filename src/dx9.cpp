@@ -10,6 +10,8 @@
 #include <SDL3/SDL.h>
 #include <d3d9.h>
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <libgen.h>
 #include <limits.h>
 #include <mutex>
@@ -526,6 +528,8 @@ static int vulkan_level(bool *descriptor_indexing)
 }
 
 extern "C" IDirect3D9 *gl9_create(unsigned sdk_version);
+extern "C" { extern const unsigned char bundle_dxvk_3_1_1[] __attribute__((weak)), bundle_dxvk_3_1_1_end[] __attribute__((weak)), bundle_dxvk_2_7_1[] __attribute__((weak)),
+    bundle_dxvk_2_7_1_end[] __attribute__((weak)), bundle_dxvk_2_6_2[] __attribute__((weak)), bundle_dxvk_2_6_2_end[] __attribute__((weak)); }
 static IDirect3D9 *(*create)(UINT);
 static bool picked, use_gl;
 static bool use_gl_now() { return use_gl; }
@@ -555,15 +559,28 @@ static void pick_renderer()
     setenv("DXVK_WSI_DRIVER", "SDL3", 0);
     setenv("DXVK_LOG_PATH", "none", 0);                 /* log to stderr only, write no files */
     for (const std::string &path : paths) {
-        void *lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        void *lib = NULL;
+        /* The one-file build carries the libraries inside itself: each is handed to the system from memory, nothing is written to disk. */
+        static const struct { const char *version; const unsigned char *data, *end; } packed[] = {
+            { "3.1.1", bundle_dxvk_3_1_1, bundle_dxvk_3_1_1_end }, { "2.7.1", bundle_dxvk_2_7_1, bundle_dxvk_2_7_1_end }, { "2.6.2", bundle_dxvk_2_6_2, bundle_dxvk_2_6_2_end } };
+        std::string from = path;
+        for (const auto &b : packed) {
+            if (!b.data || getenv("SA_DXVK_LIB") || path.find(std::string("dxvk-native-") + b.version) == std::string::npos) continue;
+            int fd = memfd_create("libdxvk_d3d9.so", MFD_CLOEXEC);
+            size_t size = b.end - b.data, done = 0;
+            while (fd >= 0 && done < size) { ssize_t w = write(fd, b.data + done, size - done); if (w <= 0) break; done += w; }
+            if (fd >= 0 && done == size) { lib = dlopen(("/proc/self/fd/" + std::to_string(fd)).c_str(), RTLD_NOW | RTLD_LOCAL); from = std::string("inside this program (version ") + b.version + ")"; }
+            if (fd >= 0) close(fd);
+        }
+        if (!lib) lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!lib) { LOG("DXVK not loaded (%s)", dlerror()); continue; }
         IDirect3D9 *(*fn)(UINT) = (IDirect3D9 *(*)(UINT))dlsym(lib, "Direct3DCreate9");
         IDirect3D9 *d3d = NULL;
         try { d3d = fn ? fn(D3D_SDK_VERSION) : NULL; } catch (...) { }                         /* DXVK throws when no graphics card suits it */
-        if (!d3d) { LOG("DXVK at %s cannot use this graphics card", path.c_str()); dlclose(lib); continue; }
+        if (!d3d) { LOG("DXVK at %s cannot use this graphics card", from.c_str()); dlclose(lib); continue; }
         d3d->Release();
         create = fn;
-        LOG("DXVK native Direct3D 9 loaded from %s", path.c_str());
+        LOG("DXVK native Direct3D 9 loaded from %s", from.c_str());
         return;
     }
     use_gl = true;

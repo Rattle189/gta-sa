@@ -79,6 +79,24 @@ Other files: `src/sync.c` (threads, events, semaphores, mutexes), `src/user.c`
 - When copying the folder, keep symlinks (use tar). `tools/unpack-dxvk.sh` restores the DXVK files
   from the archives in `third_party` if they were lost.
 
+## One file: gta_sa
+
+Both build scripts also produce `gta_sa`: the loader with the three DXVK libraries packed inside, so
+that single file is all you copy to another machine. Nothing of the game is in it. Start it with the
+game's folder or its exe (`./gta_sa "/path/to/GTA San Andreas"`), or with no path at all when it lies
+in the game folder, is started from there, or was told once with `./gta_sa --game /path`.
+`./gta_sa --licenses` prints the licences of what is packed in. It still uses the system's SDL3,
+FreeType, fontconfig, Vulkan and graphics driver (the static script links the rest in).
+
+## Steam joining for the co-op mod
+
+SA:COOP can host a Steam lobby as Spacewar (app 480) and take invites, and on Windows it uses
+`coop\steam_api.dll` for that. Here the loader answers in that file's place with the Linux library of
+Valve's Steamworks SDK: put `redistributable_bin/linux64/libsteam_api.so` from the SDK beside the
+program (or in `third_party/steam/`), have Steam running, and set `enabled = 1` under `[steam]` in
+`coop.ini`. The library is not in this repository and not packed into `gta_sa`. Invites go through
+Steam's friends window: Steam's overlay is not drawn into the game.
+
 ## One thing to click
 
 `gta_sa_x86_64` is built next to `sa-loader`. It finds your `gta_sa.exe` (in `~/Games/GTA San Andreas`,

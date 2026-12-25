@@ -79,6 +79,8 @@ LIBS="-lSDL3 -Wl,-Bstatic -lvorbisfile -lvorbis -logg -Wl,-Bdynamic $(pkg-config
 make clean
 make -j"$(nproc)" LDFLAGS="$LDFLAGS" LIBS="$LIBS"
 echo
-echo "Built ./sa-loader. Shared libraries it still needs:"
-ldd ./sa-loader | awk '{print "  " $1}' | grep -v "linux-vdso\|ld-linux"
-echo "Run it with: ./sa-loader /path/to/gta_sa.exe"
+echo "Built ./gta_sa: one file with the loader and the DXVK libraries inside. Copy it anywhere."
+echo "Shared libraries it still needs from the system:"
+ldd ./gta_sa | awk '{print "  " $1}' | grep -v "linux-vdso\|ld-linux"
+[ "$sdl" = local ] && echo "This system had no SDL3, so third_party/sdl3-local must travel with it, in the same place beside it."
+echo "Run it with: ./gta_sa /path/to/the/game/folder   (./gta_sa --licenses shows the packed libraries' licences)"

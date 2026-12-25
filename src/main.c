@@ -20,6 +20,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -620,11 +621,52 @@ void loader_restart(void)
     die("cannot restart the loader");
 }
 
+extern const char bundle_notices[] __attribute__((weak));
+static int is_file(const char *p) { struct stat st; return !stat(p, &st) && S_ISREG(st.st_mode); }
+static int exe_in(char *out, const char *dir)
+{
+    static const char *const names[] = { "gta_sa.exe", "gta-sa.exe", "GTA_SA.EXE" };
+    for (int i = 0; i < 3; i++) { snprintf(out, PATH_MAX, "%s/%s", dir, names[i]); if (is_file(out)) return 1; }
+    return 0;
+}
+/* The game when no path was given: SA_GAME_EXE, the place saved with --game, beside this program, the current folder. */
+static const char *find_game(const char *given, int save)
+{
+    static char game[PATH_MAX]; char conf[PATH_MAX], self[PATH_MAX] = "", buf[PATH_MAX + 32];
+    const char *home = getenv("HOME") ? getenv("HOME") : ".", *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg) snprintf(conf, sizeof conf, "%s/sa-loader", xdg); else snprintf(conf, sizeof conf, "%s/.config/sa-loader", home);
+    if (given) {
+        struct stat st;
+        if (stat(given, &st)) return given;                   /* reported as missing later */
+        if (S_ISDIR(st.st_mode)) { if (!exe_in(game, given)) { fprintf(stderr, "no gta_sa.exe in %s\n", given); exit(2); } }
+        else snprintf(game, sizeof game, "%s", given);
+        if (save) {
+            char full[PATH_MAX];
+            if (realpath(game, full)) { mkdir(conf, 0755); snprintf(buf, sizeof buf, "%s/game", conf); FILE *f = fopen(buf, "w");
+                if (f) { fprintf(f, "%s\n", full); fclose(f); printf("Saved. From now on the game is started from %s\n", full); } }
+        }
+        return game;
+    }
+    const char *env = getenv("SA_GAME_EXE");
+    if (env && is_file(env)) return env;
+    snprintf(buf, sizeof buf, "%s/game", conf);
+    FILE *f = fopen(buf, "r");
+    if (f) { if (fgets(game, sizeof game, f)) game[strcspn(game, "\n")] = 0; fclose(f); if (is_file(game)) return game; }
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n > 0 && exe_in(game, dirname(self))) return game;
+    if (exe_in(game, ".")) return game;
+    return NULL;
+}
 static void usage(const char *self, int code)
 {
     fprintf(code ? stderr : stdout,
-        "usage: %s [options] /path/to/gta_sa.exe\n"
+        "usage: %s [options] [/path/to/gta_sa.exe or the game's folder]\n"
         "\n"
+        "Without a path the game is looked for in SA_GAME_EXE, the place saved with --game, the\n"
+        "folder this program is in and the current folder.\n"
+        "\n"
+        "  --game PATH          remember where the game is, for later starts without a path\n"
+        "  --licenses           show the licences of the libraries packed into this program\n"
         "  -fullscreen          fill the screen (borderless; the display mode is not changed)\n"
         "  -opengl              draw with the loader's own OpenGL 3.3 renderer instead of DXVK (unfinished;\n"
         "                       used by itself when the graphics card has no Vulkan that DXVK accepts)\n"
@@ -667,7 +709,7 @@ int main(int argc, char **argv)
     trace = getenv("SA_TRACE") != NULL;
     if (getenv("SA_STOCK_TRAFFIC")) traffic_variety = 0;
     saved_argv = argv;
-    int check_mods = 0; const char *path = NULL, *dir_arg = getenv("SA_GAME_DIR");
+    int check_mods = 0, save_game = 0; const char *path = NULL, *dir_arg = getenv("SA_GAME_DIR");
     int first_guest_arg = argc;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *o = a;
@@ -698,9 +740,16 @@ int main(int argc, char **argv)
             opt.reverb = (int)v + 1; i++;
         }
         else if (!strcmp(o, "check-mods")) check_mods = 1;
+        else if (!strcmp(o, "game") && i + 1 < argc) { path = argv[++i]; save_game = 1; }
+        else if (!strcmp(o, "licenses") || !strcmp(o, "licences")) {
+            if (bundle_notices) fputs(bundle_notices, stdout);
+            else puts("This build has no libraries packed into it: DXVK is loaded from the third_party folder beside it,\nwhere its licence is found.");
+            exit(0);
+        }
         else if (!strcmp(o, "no-traffic-variety")) traffic_variety = 0;
         else { fprintf(stderr, "%s: unknown option %s\n\n", argv[0], a); usage(argv[0], 2); }
     }
+    path = find_game(path, save_game);
     if (check_mods) {
         if (path && realpath(path, game_dir)) dirname(game_dir);     /* libraries may also sit in the game folder */
         exit(module_check_plugins() ? 1 : 0);

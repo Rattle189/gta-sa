@@ -13,8 +13,8 @@
  *  - strings Steam returns live above 4 GiB and are copied down.
  *
  * The library is not part of this repository (its licence does not allow passing it on in source
- * form): put the SDK's redistributable_bin/linux64/libsteam_api.so in third_party/steam/ next to
- * the loader, or name it with SA_STEAM_LIB. Without it there simply is no steam_api.dll. */
+ * form): put the SDK's redistributable_bin/linux64/libsteam_api.so beside the program (or in
+ * third_party/steam/ there), or name it with SA_STEAM_LIB. Without it there simply is no steam_api.dll. */
 #include "loader.h"
 #include <dlfcn.h>
 #include <libgen.h>
@@ -58,7 +58,9 @@ int steam_bridge_available(void)
     char self[PATH_MAX] = "", path[PATH_MAX + 64];
     ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
     const char *named = getenv("SA_STEAM_LIB");
-    snprintf(path, sizeof path, "%s/third_party/steam/libsteam_api.so", n > 0 ? dirname(self) : ".");
+    const char *dir = n > 0 ? dirname(self) : ".";
+    snprintf(path, sizeof path, "%s/libsteam_api.so", dir);                         /* beside the program, or in third_party/steam */
+    if (access(path, R_OK)) snprintf(path, sizeof path, "%s/third_party/steam/libsteam_api.so", dir);
     if (!named && access(path, R_OK)) return 0;             /* not installed: say nothing, most people do not use it */
     void *l = dlopen(named ? named : path, RTLD_NOW | RTLD_LOCAL);
     if (!l) { LOG("Steam: the Linux Steam library did not load (%s)", dlerror()); return 0; }
