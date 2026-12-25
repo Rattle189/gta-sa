@@ -318,18 +318,26 @@ static Layout layout_from_fvf(DWORD fvf)
     return l;
 }
 
-/* ---- shaders the game brings along: kept, not yet translated -------------------------------- */
+/* ---- shaders the game brings along: translated to GLSL when created (gl9_shader.h) ---------- */
+#include "gl9_shader.h"
+static uint32_t next_shader_id;
 struct VertexShader : StubIDirect3DVertexShader9 {
-    std::vector<DWORD> code;
+    std::vector<DWORD> code; Translated tr; uint32_t id = ++next_shader_id;
     HRESULT GetDevice(IDirect3DDevice9 **d) override;
     HRESULT GetFunction(void *out, UINT *n) override { if (out) memcpy(out, code.data(), code.size() * 4); *n = (UINT)code.size() * 4; return D3D_OK; }
 };
 struct PixelShader : StubIDirect3DPixelShader9 {
-    std::vector<DWORD> code;
+    std::vector<DWORD> code; Translated tr; uint32_t id = ++next_shader_id;
     HRESULT GetDevice(IDirect3DDevice9 **d) override;
     HRESULT GetFunction(void *out, UINT *n) override { if (out) memcpy(out, code.data(), code.size() * 4); *n = (UINT)code.size() * 4; return D3D_OK; }
 };
 static std::vector<DWORD> copy_shader(const DWORD *f) { size_t n = 0; while (f[n] != 0x0000ffff && n < 65536) n++; return std::vector<DWORD>(f, f + n + 1); }
+static void translate_shader(const std::vector<DWORD> &code, Translated *tr)
+{
+    sh9::translate(code.data(), code.size(), tr);
+    if (!tr->ok) LOG("OpenGL renderer: a %s shader of version %d.%d is not translated (%s); what is drawn with it is left out",
+                     tr->is_ps ? "pixel" : "vertex", tr->major, tr->minor, tr->why.c_str());
+}
 
 /* ---- device state --------------------------------------------------------------------------- */
 struct Stream { VertexBuffer *vb; UINT offset, stride; };
@@ -341,7 +349,7 @@ struct State {
     DWORD fvf; VertexDeclaration *decl;
     Stream stream[4]; IndexBuffer *indices; IDirect3DBaseTexture9 *tex[8];
     VertexShader *vs; PixelShader *ps;
-    float vsc[256][4], psc[32][4];
+    float vsc[256][4], psc[224][4];
 };
 struct StateBlock : StubIDirect3DStateBlock9 {
     State s; Device *dev;
@@ -356,12 +364,15 @@ struct FFKey {
     uint8_t rhw, lighting, has_normal, has_c0, has_c1, normalize, specular, colorvertex;
     uint8_t src_diffuse, src_specular, src_ambient, src_emissive;
     uint8_t fog, fog_mode, alpha_func, nstages, light_type[8];
+    uint8_t fog_vs, pad[3];          /* fog_vs: the vertex shader gives the fog factor itself */
+    uint32_t vs_id, ps_id;           /* the game's own shaders, 0 for the fixed pipeline */
     StageKey st[8];
 };
 struct Program {
     GLuint id = 0;
     GLint u_wv, u_proj, u_vp, u_texmat, u_mat_diffuse, u_mat_ambient, u_mat_specular, u_mat_emissive, u_mat_power, u_ambient,
-          u_lpos, u_ldir, u_ldiff, u_lspec, u_lamb, u_latt, u_lspot, u_fog, u_fogcolor, u_alpharef, u_tfactor;
+          u_lpos, u_ldir, u_ldiff, u_lspec, u_lamb, u_latt, u_lspot, u_fog, u_fogcolor, u_alpharef, u_tfactor, u_vc, u_pc;
+    uint64_t vc_gen = 0, pc_gen = 0;
     /* what was last sent, so that unchanged values are not sent again */
     bool sent = false, uses_texmat = false;
     float vp[4]; D3DMATRIX wv, proj, texmat[8], view; D3DMATERIAL9 mat; DWORD ambient, fogcolor, tfactor, alpharef; float fog[4];
@@ -426,7 +437,7 @@ static GLuint compile(GLenum type, const std::string &src)
     if (!ok) { char log[2048]; glGetShaderInfoLog(s, sizeof log, nullptr, log); LOG("OpenGL renderer: a generated shader does not compile: %s\n%s", log, src.c_str()); }
     return s;
 }
-static Program build_program(const FFKey &k)
+static Program build_program(const FFKey &k, const Translated *vst, const Translated *pst)
 {
     std::string vs = "#version 330 core\n"
         "layout(location=0) in vec4 a_pos; layout(location=2) in vec3 a_normal; layout(location=3) in vec4 a_color0; layout(location=4) in vec4 a_color1;\n"
@@ -508,11 +519,34 @@ static Program build_program(const FFKey &k)
     static const char *const cmp[] = { "", "true", "a8 >= u_alpharef", "a8 != u_alpharef", "a8 > u_alpharef", "a8 <= u_alpharef", "a8 == u_alpharef", "a8 < u_alpharef", "false" };
     if (k.alpha_func && k.alpha_func != D3DCMP_ALWAYS) fs += std::string("    { float a8 = floor(clamp(cur.a, 0.0, 1.0) * 255.0 + 0.5); if (") + cmp[k.alpha_func] + ") discard; }\n";
     if (k.fog && !k.rhw) {
-        fs += k.fog_mode == D3DFOG_LINEAR ? "    float f = (u_fog.y - abs(v_fogz)) * u_fog.z;\n" : k.fog_mode == D3DFOG_EXP ? "    float f = exp(-u_fog.w * abs(v_fogz));\n" : "    float f = exp(-u_fog.w * u_fog.w * v_fogz * v_fogz);\n";
+        fs += k.fog_vs ? "    float f = v_fogz;\n" : k.fog_mode == D3DFOG_LINEAR ? "    float f = (u_fog.y - abs(v_fogz)) * u_fog.z;\n" : k.fog_mode == D3DFOG_EXP ? "    float f = exp(-u_fog.w * abs(v_fogz));\n" : "    float f = exp(-u_fog.w * u_fog.w * v_fogz * v_fogz);\n";
         fs += "    cur.rgb = mix(u_fogcolor.rgb, cur.rgb, clamp(f, 0.0, 1.0));\n";
     }
     fs += "    o_color = cur;\n}\n";
+    if (pst) {                                               /* the game's pixel shader, then the same alpha test and fog */
+        size_t tail = fs.find(k.alpha_func && k.alpha_func != D3DCMP_ALWAYS ? "    { float a8" : (k.fog && !k.rhw) ? "    float f = " : "    o_color = cur;");
+        fs = "#version 330 core\n"
+             "in vec4 v_diffuse, v_specular; in vec4 v_tc[8]; in float v_fogz;\n"
+             "uniform sampler2D u_tex[8]; uniform vec4 pc[224]; uniform vec4 u_tfactor, u_fog, u_fogcolor; uniform float u_alpharef;\n"
+             "out vec4 o_color;\n"
+             "void main() {\n    vec4 cur = vec4(0.0), oC0 = vec4(0.0), oX = vec4(0.0);\n" + pst->body + fs.substr(tail);
+    }
+    if (vst) {
+        vs = "#version 330 core\n";
+        for (int i = 0; i < 16; i++) if (vst->inputs >> i & 1) vs += "layout(location=" + std::to_string(i) + ") in vec4 in" + std::to_string(i) + ";\n";
+        vs += "uniform vec4 vc[256]; uniform vec4 u_vp;\n"
+              "out vec4 v_diffuse, v_specular; out vec4 v_tc[8]; out float v_fogz;\n"
+              "void main() {\n"
+              "    vec4 oPos = vec4(0.0, 0.0, 0.0, 1.0), oFog = vec4(1.0), oPts = vec4(1.0), oX = vec4(0.0); ivec4 a0 = ivec4(0);\n"
+              "    vec4 oD[2] = vec4[2](vec4(1.0), vec4(0.0)); vec4 oT[8]; for (int i = 0; i < 8; i++) oT[i] = vec4(0.0, 0.0, 0.0, 1.0);\n"
+              + vst->body +
+              "    v_diffuse = clamp(oD[0], 0.0, 1.0); v_specular = clamp(oD[1], 0.0, 1.0);\n"
+              "    for (int i = 0; i < 8; i++) v_tc[i] = oT[i];\n" +
+              (k.fog_vs ? "    v_fogz = oFog.x;\n" : "    v_fogz = oPos.w;\n") +
+              "    vec4 clip = oPos;\n" + VS_TAIL + "}\n";
+    }
 
+    if ((vst || pst) && getenv("SA_GL_SHADERLOG")) LOG("OpenGL renderer: program with %s vertex and %s pixel stage\n%s\n%s", vst ? "the game's" : "our", pst ? "the game's" : "our", vst ? vs.c_str() : "", pst ? fs.c_str() : "");
     Program p; p.id = glCreateProgram();
     GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
     glAttachShader(p.id, v); glAttachShader(p.id, f); glLinkProgram(p.id);
@@ -523,8 +557,9 @@ static Program build_program(const FFKey &k)
     for (int i = 0; i < 8; i++) { GLint l = glGetUniformLocation(p.id, ("u_tex[" + std::to_string(i) + "]").c_str()); if (l >= 0) glUniform1i(l, i); }
 #define U(n) p.n = glGetUniformLocation(p.id, #n)
     U(u_wv); U(u_proj); U(u_vp); U(u_texmat); U(u_mat_diffuse); U(u_mat_ambient); U(u_mat_specular); U(u_mat_emissive); U(u_mat_power); U(u_ambient);
-    U(u_lpos); U(u_ldir); U(u_ldiff); U(u_lspec); U(u_lamb); U(u_latt); U(u_lspot); U(u_fog); U(u_fogcolor); U(u_alpharef); U(u_tfactor);
+    U(u_lpos); U(u_ldir); U(u_ldiff); U(u_lspec); U(u_lamb); U(u_latt); U(u_lspot); U(u_fog); U(u_fogcolor); U(u_alpharef); U(u_tfactor); U(u_vc); U(u_pc);
 #undef U
+    p.u_vc = glGetUniformLocation(p.id, "vc"); p.u_pc = glGetUniformLocation(p.id, "pc");
     for (int i = 0; i < k.nstages; i++) if (k.st[i].ttf) p.uses_texmat = true;
     return p;
 }
@@ -591,7 +626,7 @@ struct Device : StubIDirect3DDevice9 {
     void forget() { c.valid = false; c.attribs_valid = false; c.program = 0; c.ib = 0; for (int i = 0; i < 8; i++) { c.tex[i] = ~0u; } }
     Layout fvf_layout; DWORD fvf_layout_for = ~0u;
     bool fb_dirty = true; float anisotropy_max = 1; DWORD force_aniso = 0;   /* SA_ANISO=N: at least N-times anisotropic filtering on mipmapped textures (default 4, 1 = as the game asks) */
-    uint64_t draws = 0, skipped_shader_draws = 0;
+    uint64_t draws = 0, skipped_shader_draws = 0, vsc_gen = 1, psc_gen = 1;
 
     /* SA_VSYNC=0 or 1 overrides what the game asks for */
     int vsync() { const char *e = getenv("SA_VSYNC"); return e ? atoi(e) : pp.PresentationInterval == D3DPRESENT_INTERVAL_IMMEDIATE ? 0 : 1; }
@@ -727,10 +762,10 @@ struct Device : StubIDirect3DDevice9 {
     HRESULT GetVertexDeclaration(IDirect3DVertexDeclaration9 **out) override { *out = s.decl; if (s.decl) s.decl->AddRef(); return D3D_OK; }
     HRESULT SetFVF(DWORD fvf) override { s.fvf = fvf; s.decl = nullptr; return D3D_OK; }
     HRESULT GetFVF(DWORD *fvf) override { *fvf = s.decl ? 0 : s.fvf; return D3D_OK; }
-    HRESULT CreateVertexShader(const DWORD *f, IDirect3DVertexShader9 **out) override { VertexShader *v = new VertexShader; v->code = copy_shader(f); *out = v; return D3D_OK; }
+    HRESULT CreateVertexShader(const DWORD *f, IDirect3DVertexShader9 **out) override { VertexShader *v = new VertexShader; v->code = copy_shader(f); translate_shader(v->code, &v->tr); *out = v; return D3D_OK; }
     HRESULT SetVertexShader(IDirect3DVertexShader9 *v) override { s.vs = (VertexShader *)v; return D3D_OK; }
     HRESULT GetVertexShader(IDirect3DVertexShader9 **out) override { *out = s.vs; if (s.vs) s.vs->AddRef(); return D3D_OK; }
-    HRESULT SetVertexShaderConstantF(UINT r, const float *v, UINT n) override { if (r + n <= 256) memcpy(s.vsc[r], v, n * 16); return D3D_OK; }
+    HRESULT SetVertexShaderConstantF(UINT r, const float *v, UINT n) override { if (r + n <= 256) { memcpy(s.vsc[r], v, n * 16); vsc_gen++; } return D3D_OK; }
     HRESULT GetVertexShaderConstantF(UINT r, float *v, UINT n) override { if (r + n > 256) return D3DERR_INVALIDCALL; memcpy(v, s.vsc[r], n * 16); return D3D_OK; }
     HRESULT SetStreamSource(UINT i, IDirect3DVertexBuffer9 *vb, UINT off, UINT stride) override
     {
@@ -747,11 +782,11 @@ struct Device : StubIDirect3DDevice9 {
     HRESULT SetStreamSourceFreq(UINT, UINT) override { return D3D_OK; }
     HRESULT SetIndices(IDirect3DIndexBuffer9 *ib) override { if (ib) ib->AddRef(); if (s.indices) s.indices->Release(); s.indices = (IndexBuffer *)ib; return D3D_OK; }
     HRESULT GetIndices(IDirect3DIndexBuffer9 **ib) override { *ib = s.indices; if (s.indices) s.indices->AddRef(); return D3D_OK; }
-    HRESULT CreatePixelShader(const DWORD *f, IDirect3DPixelShader9 **out) override { PixelShader *p = new PixelShader; p->code = copy_shader(f); *out = p; return D3D_OK; }
+    HRESULT CreatePixelShader(const DWORD *f, IDirect3DPixelShader9 **out) override { PixelShader *p = new PixelShader; p->code = copy_shader(f); translate_shader(p->code, &p->tr); *out = p; return D3D_OK; }
     HRESULT SetPixelShader(IDirect3DPixelShader9 *p) override { s.ps = (PixelShader *)p; return D3D_OK; }
     HRESULT GetPixelShader(IDirect3DPixelShader9 **out) override { *out = s.ps; if (s.ps) s.ps->AddRef(); return D3D_OK; }
-    HRESULT SetPixelShaderConstantF(UINT r, const float *v, UINT n) override { if (r + n <= 32) memcpy(s.psc[r], v, n * 16); return D3D_OK; }
-    HRESULT GetPixelShaderConstantF(UINT r, float *v, UINT n) override { if (r + n > 32) return D3DERR_INVALIDCALL; memcpy(v, s.psc[r], n * 16); return D3D_OK; }
+    HRESULT SetPixelShaderConstantF(UINT r, const float *v, UINT n) override { if (r + n <= 224) { memcpy(s.psc[r], v, n * 16); psc_gen++; } return D3D_OK; }
+    HRESULT GetPixelShaderConstantF(UINT r, float *v, UINT n) override { if (r + n > 224) return D3DERR_INVALIDCALL; memcpy(v, s.psc[r], n * 16); return D3D_OK; }
     HRESULT CreateQuery(D3DQUERYTYPE, IDirect3DQuery9 **out) override { if (out) *out = nullptr; return D3DERR_NOTAVAILABLE; }
 };
 
@@ -765,7 +800,7 @@ HRESULT StateBlock::Apply()
     for (int i = 0; i < 8; i++) dev->SetTexture(i, s.tex[i]);
     for (int i = 0; i < 4; i++) dev->SetStreamSource(i, s.stream[i].vb, s.stream[i].offset, s.stream[i].stride);
     dev->SetIndices(s.indices);
-    dev->s = s;
+    dev->s = s; dev->vsc_gen++; dev->psc_gen++;
     return D3D_OK;
 }
 #define GET_DEVICE(T) HRESULT T::GetDevice(IDirect3DDevice9 **d) { the_device->AddRef(); *d = the_device; return D3D_OK; }
@@ -1029,10 +1064,9 @@ void Device::apply_states(bool rhw)
 bool Device::prepare_draw(const Layout &l, const Stream *streams, GLuint override_vb, UINT override_stride)
 {
     draws++;
-    if (s.vs || s.ps) {                                      /* the game's own shader programs: not translated yet */
-        if (!skipped_shader_draws++) LOG("OpenGL renderer: draws that use the game's shader programs are skipped for now");
-        return false;
-    }
+    VertexShader *vsh = l.rhw ? nullptr : s.vs;             /* vertices already in screen space bypass the vertex shader */
+    PixelShader *psh = s.ps;
+    if ((vsh && !vsh->tr.ok) || (psh && !psh->tr.ok)) { skipped_shader_draws++; return false; }
     const DWORD *r = s.rs;
     FFKey k; memset(&k, 0, sizeof k);
     k.rhw = l.rhw; k.has_normal = l.has[A_NORMAL]; k.has_c0 = l.has[A_COLOR0]; k.has_c1 = l.has[A_COLOR1];
@@ -1040,9 +1074,21 @@ bool Device::prepare_draw(const Layout &l, const Stream *streams, GLuint overrid
     k.src_diffuse = (uint8_t)r[D3DRS_DIFFUSEMATERIALSOURCE]; k.src_specular = (uint8_t)r[D3DRS_SPECULARMATERIALSOURCE]; k.src_ambient = (uint8_t)r[D3DRS_AMBIENTMATERIALSOURCE]; k.src_emissive = (uint8_t)r[D3DRS_EMISSIVEMATERIALSOURCE];
     k.fog = r[D3DRS_FOGENABLE] && !l.rhw; k.fog_mode = (uint8_t)(r[D3DRS_FOGTABLEMODE] ? r[D3DRS_FOGTABLEMODE] : r[D3DRS_FOGVERTEXMODE]); if (k.fog && !k.fog_mode) k.fog = 0;
     k.alpha_func = r[D3DRS_ALPHATESTENABLE] ? (uint8_t)r[D3DRS_ALPHAFUNC] : 0;
+    if (vsh) {
+        k.vs_id = vsh->id; k.lighting = k.has_normal = k.has_c0 = k.has_c1 = k.normalize = k.colorvertex = 0;
+        k.src_diffuse = k.src_specular = k.src_ambient = k.src_emissive = 0;
+        k.fog = r[D3DRS_FOGENABLE] != 0; k.fog_vs = !r[D3DRS_FOGTABLEMODE]; if (k.fog_vs) k.fog_mode = 0;
+    }
+    if (psh) { k.ps_id = psh->id; k.specular = 0; if (psh->tr.major >= 3) k.fog = 0; }
     if (k.lighting) for (int i = 0; i < 8; i++) k.light_type[i] = s.light_on[i] ? (uint8_t)s.light[i].Type : 0;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 8 && !(vsh && psh); i++) {
         const DWORD *t = s.tss[i];
+        if (psh) {                                           /* a pixel shader reads every texture coordinate: pass all of them on */
+            StageKey &q = k.st[k.nstages++];
+            q.tci_index = (uint8_t)(t[D3DTSS_TEXCOORDINDEX] & 7); q.tci_gen = l.rhw ? 0 : (uint8_t)((t[D3DTSS_TEXCOORDINDEX] >> 16) & 3);
+            q.ttf = l.rhw ? 0 : (uint8_t)(t[D3DTSS_TEXTURETRANSFORMFLAGS] & 7); q.tcsize = l.tcsize[q.tci_index];
+            continue;
+        }
         if (t[D3DTSS_COLOROP] == D3DTOP_DISABLE) break;
         StageKey &q = k.st[k.nstages++];
         q.cop = (uint8_t)t[D3DTSS_COLOROP]; q.ca1 = (uint8_t)t[D3DTSS_COLORARG1]; q.ca2 = (uint8_t)t[D3DTSS_COLORARG2]; q.ca0 = (uint8_t)t[D3DTSS_COLORARG0];
@@ -1055,7 +1101,7 @@ bool Device::prepare_draw(const Layout &l, const Stream *streams, GLuint overrid
     if (!last_key_valid || memcmp(&k, &last_key, sizeof k)) {
         std::string key((const char *)&k, sizeof k);
         auto it = programs.find(key);
-        if (it == programs.end()) { it = programs.emplace(key, build_program(k)).first; c.program = it->second.id; }   /* building leaves it in use */
+        if (it == programs.end()) { it = programs.emplace(key, build_program(k, vsh ? &vsh->tr : nullptr, psh ? &psh->tr : nullptr)).first; c.program = it->second.id; }   /* building leaves it in use */
         p = current = &it->second; last_key = k; last_key_valid = true;
     }
     if (c.program != p->id) { glUseProgram(p->id); c.program = p->id; }
@@ -1065,7 +1111,9 @@ bool Device::prepare_draw(const Layout &l, const Stream *streams, GLuint overrid
     bool first = !p->sent; p->sent = true;
     float vp[4] = { l.rhw ? 2.0f / s.vp.Width : 0, l.rhw ? 2.0f / s.vp.Height : 0, l.rhw ? 0 : 1.0f / s.vp.Width, l.rhw ? 0 : 1.0f / s.vp.Height };
     if (p->u_vp >= 0 && (first || memcmp(vp, p->vp, sizeof vp))) { glUniform4fv(p->u_vp, 1, vp); memcpy(p->vp, vp, sizeof vp); }
-    if (!l.rhw) {
+    if (vsh && p->u_vc >= 0 && (first || p->vc_gen != vsc_gen)) { glUniform4fv(p->u_vc, vsh->tr.nconst ? vsh->tr.nconst : 1, s.vsc[0]); p->vc_gen = vsc_gen; }
+    if (psh && p->u_pc >= 0 && (first || p->pc_gen != psc_gen)) { glUniform4fv(p->u_pc, psh->tr.nconst ? psh->tr.nconst : 1, s.psc[0]); p->pc_gen = psc_gen; }
+    if (!l.rhw && !vsh) {
         D3DMATRIX wv = mul(s.world, s.view);
         if (p->u_wv >= 0 && (first || memcmp(&wv, &p->wv, sizeof wv))) { glUniformMatrix4fv(p->u_wv, 1, GL_FALSE, &wv.m[0][0]); p->wv = wv; }
         if (p->u_proj >= 0 && (first || memcmp(&s.proj, &p->proj, sizeof s.proj))) { glUniformMatrix4fv(p->u_proj, 1, GL_FALSE, &s.proj.m[0][0]); p->proj = s.proj; }
@@ -1128,8 +1176,8 @@ bool Device::prepare_draw(const Layout &l, const Stream *streams, GLuint overrid
     bool used[16] = {};
     for (const auto &e : l.el) {
         int a = attrib_of(e);
-        if (a < 0 || a == A_WEIGHT || a == A_INDICES || a == A_PSIZE) continue;
-        GLuint loc = a == A_POS ? 0 : a == A_NORMAL ? 2 : a == A_COLOR0 ? 3 : a == A_COLOR1 ? 4 : 5 + (a - A_TEX0);
+        if (a < 0) continue;
+        GLuint loc = a == A_POS ? 0 : a == A_WEIGHT ? 1 : a == A_NORMAL ? 2 : a == A_COLOR0 ? 3 : a == A_COLOR1 ? 4 : a == A_INDICES ? 13 : a == A_PSIZE ? 14 : 5 + (a - A_TEX0);
         GLuint buf; UINT stride; size_t base;
         if (override_vb) { if (e.Stream) continue; buf = override_vb; stride = override_stride; base = 0; }
         else { const Stream &st = streams[e.Stream < 4 ? e.Stream : 0]; if (!st.vb) continue; buf = st.vb->buf; stride = st.stride; base = st.offset; }
@@ -1155,7 +1203,7 @@ bool Device::prepare_draw(const Layout &l, const Stream *streams, GLuint overrid
         }
         glEnableVertexAttribArray(loc); used[loc] = true;
     }
-    for (GLuint loc = 0; loc < 13; loc++) if (!used[loc]) glDisableVertexAttribArray(loc);
+    for (GLuint loc = 0; loc < 15; loc++) if (!used[loc]) glDisableVertexAttribArray(loc);
     return true;
 }
 static GLenum gl_mode(D3DPRIMITIVETYPE t) { static const GLenum m[] = { GL_POINTS, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN }; return (unsigned)t <= 6 ? m[t] : GL_TRIANGLES; }
@@ -1260,8 +1308,13 @@ struct Direct3D : StubIDirect3D9 {
         c->VertexProcessingCaps = D3DVTXPCAPS_TEXGEN | D3DVTXPCAPS_MATERIALSOURCE7 | D3DVTXPCAPS_DIRECTIONALLIGHTS | D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER;
         c->MaxActiveLights = 8; c->MaxUserClipPlanes = 0; c->MaxVertexBlendMatrices = 0; c->MaxVertexBlendMatrixIndex = 0;
         c->MaxPointSize = 64; c->MaxPrimitiveCount = 0xfffff; c->MaxVertexIndex = 0xffffff; c->MaxStreams = 4; c->MaxStreamStride = 255;
-        c->VertexShaderVersion = D3DVS_VERSION(0, 0); c->MaxVertexShaderConst = 0;      /* until the shader translator exists */
-        c->PixelShaderVersion = D3DPS_VERSION(0, 0); c->PixelShader1xMaxValue = 0;
+        if (getenv("SA_GL_NOSHADERS")) { c->VertexShaderVersion = D3DVS_VERSION(0, 0); c->PixelShaderVersion = D3DPS_VERSION(0, 0); }
+        else {                                               /* the game's shaders are translated to GLSL (gl9_shader.h) */
+            c->VertexShaderVersion = D3DVS_VERSION(3, 0); c->MaxVertexShaderConst = 256;
+            c->PixelShaderVersion = D3DPS_VERSION(3, 0); c->PixelShader1xMaxValue = 8.0f;
+            c->VS20Caps.NumTemps = 32; c->PS20Caps.NumTemps = 32; c->MaxVShaderInstructionsExecuted = 65535; c->MaxPShaderInstructionsExecuted = 65535;
+            c->MaxVertexShader30InstructionSlots = 32768; c->MaxPixelShader30InstructionSlots = 32768;
+        }
         c->DevCaps2 = D3DDEVCAPS2_STREAMOFFSET; c->NumSimultaneousRTs = 1; c->StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
         c->DeclTypes = D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N | D3DDTCAPS_USHORT2N | D3DDTCAPS_USHORT4N | D3DDTCAPS_FLOAT16_2 | D3DDTCAPS_FLOAT16_4;
         return D3D_OK;

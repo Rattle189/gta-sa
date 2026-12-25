@@ -156,6 +156,11 @@ are none and uses its fixed-function paths; plugins that bring their own shaders
 cube and volume textures, occlusion queries. Anything unwritten that a program calls is named once
 in the log. `SA_VSYNC=0` or `1` overrides the vsync the game asks for.
 
+The game's own shader programs (Direct3D 9 shader versions 1.1 to 3.0, without loops and subroutines)
+are translated to GLSL by `src/gl9_shader.h`, so the game skins its people on the graphics card as it
+does with DXVK. `SA_GL_NOSHADERS=1` reports "no shaders" to the game instead, which makes it fall back
+to the fixed pipeline; `SA_GL_SHADERLOG=1` prints each translated program.
+
 ## Frame rate cap
 
 `-fps N` holds the game to N frames per second with evenly spaced frames, on either renderer. San

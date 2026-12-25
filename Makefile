@@ -37,7 +37,7 @@ build/d3d9_table.inc: tools/gen_d3d9.py
 build/gl9_stubs.inc: tools/gen_gl9_stubs.py
 	@mkdir -p build
 	python3 tools/gen_gl9_stubs.py $(DXVK)/include/dxvk/d3d9.h $@
-build/gl9.o: src/gl9.cpp src/loader.h build/gl9_stubs.inc
+build/gl9.o: src/gl9.cpp src/loader.h build/gl9_stubs.inc src/gl9_shader.h
 	$(CXX) $(CFLAGS) -std=c++17 -Wno-attributes -Ibuild -I$(DXVK)/include/dxvk -c -o $@ $<
 build/dx9.o: src/dx9.cpp src/loader.h build/d3d9_table.inc
 	$(CXX) $(CFLAGS) -std=c++17 -Wno-attributes -Ibuild -I$(DXVK)/include/dxvk -c -o $@ $<
