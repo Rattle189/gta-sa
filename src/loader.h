@@ -46,6 +46,9 @@ void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* lowmem.c: memory below 4 GiB */
 void *low_map(size_t size, uint32_t fixed);
 void low_unmap(void *p, size_t size);
+void low_set_limit(uint32_t limit);
+uint32_t low_get_limit(void);
+void low_stats(uint64_t *mapped, uint64_t *live);
 void *lalloc(size_t size, int zero);
 void *lrealloc(void *p, size_t size, int zero);
 void lfree(void *p);

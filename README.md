@@ -97,6 +97,19 @@ program (or in `third_party/steam/`), have Steam running, and set `enabled = 1` 
 `coop.ini`. The library is not in this repository and not packed into `gta_sa`. Invites go through
 Steam's friends window: Steam's overlay is not drawn into the game.
 
+## Watching memory
+
+`-memlog` writes one line a second to `~/.local/share/sa-loader/memlog-<date>-<time>.csv` (or to the
+file named in `SA_MEMLOG`), flushed at once so the last line survives a crash. Columns: address space
+mapped, resident and free on the game's side with the largest free block, the loader's heap for the
+game, resident memory outside the game's range (the loader, DXVK and the graphics driver together),
+how deep the main stack and the deepest other stack have been, the game's streaming memory against
+its limit, pool use and free entity reference records.
+
+`-addrspace 2048` keeps everything for the game below 2048 MiB, which is what a 32-bit Windows gives
+an exe that is not large-address-aware. A mod set that only dies with this option runs out of
+address space, not of anything else. The default is 3840.
+
 ## One thing to click
 
 `gta_sa_x86_64` is built next to `sa-loader`. It finds your `gta_sa.exe` (in `~/Games/GTA San Andreas`,

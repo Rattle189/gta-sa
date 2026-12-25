@@ -410,12 +410,14 @@ static __thread void (*thread_fn)(void *);
 static __thread void *thread_arg;
 static void thread_tramp(void) { thread_fn(thread_arg); }
 
+static struct { uint32_t base, size; } guest_stacks[64]; static int nguest_stacks;   /* for the memory log */
 /* Give the calling host thread a guest stack, TEB and FS selector, then run fn on that stack. */
 void guest_thread_run(void (*fn)(void *), void *arg, size_t stack_size)
 {
     if (stack_size < (1u << 20)) stack_size = 1u << 20;
     char *stack = low_map(stack_size, 0);
     if (!stack) die("no memory for a guest stack");
+    { int i = __atomic_fetch_add(&nguest_stacks, 1, __ATOMIC_RELAXED); if (i < 64) { guest_stacks[i].base = G(stack); guest_stacks[i].size = (uint32_t)stack_size; } else nguest_stacks = 64; }
     setup_teb(G(stack + stack_size), G(stack));
     module_tls_attach();
     thread_fn = fn; thread_arg = arg;
@@ -457,6 +459,75 @@ static void crash_details(greg_t *g, uint32_t *sp)
         fprintf(stderr, " %s %u/%u,", pools[i].name, used, q[2]);
     }
     fprintf(stderr, " reference records free %d; %llu s since start\n", free_references(), (unsigned long long)(time(NULL) - start_time));
+}
+/* -memlog: one line a second about where the game's memory stands, written out at once so that the
+ * last line survives a crash. Runs on its own thread and only reads. */
+static uint32_t stack_touched(int i)                        /* bytes of a guest stack that were ever used */
+{
+    unsigned char vec[2048]; uint32_t pages = guest_stacks[i].size / 4096, n = 0;
+    if (pages > sizeof vec) pages = sizeof vec;             /* the top 8 MiB at most */
+    uintptr_t from = (uintptr_t)guest_stacks[i].base + guest_stacks[i].size - pages * 4096u;
+    if (mincore((void *)from, pages * 4096u, vec)) return 0;
+    for (uint32_t k = 0; k < pages; k++) n += vec[k] & 1;
+    return n * 4096u;
+}
+static void *memlog_thread(void *arg)
+{
+    FILE *out = arg;
+    fprintf(out, "seconds,low_mapped_mb,low_resident_mb,low_free_mb,low_largest_free_mb,low_limit_mb,loader_heap_mb,outside_resident_mb,total_resident_mb,"
+                 "main_stack_kb,deepest_other_stack_kb,threads,streaming_used_mb,streaming_limit_mb,peds,vehicles,objects,tasks,events,references_free\n");
+    for (;;) {
+        /* the kernel's list of mappings with what is resident of each: below the limit is the game's side, above is ours, DXVK's and the driver's */
+        uint64_t low_map = 0, low_rss = 0, high_rss = 0, largest = 0, prev = 0x10000, limit = low_get_limit(), a = 0, b = 0;
+        FILE *f = fopen("/proc/self/smaps", "r"); char line[512];
+        if (f) {
+            while (fgets(line, sizeof line, f)) {
+                unsigned long long x, y, kb;
+                if (sscanf(line, "%llx-%llx ", &x, &y) == 2 && strchr(line, '-') < strchr(line, ' ')) {
+                    a = x; b = y;
+                    if (a < limit) { if (a > prev && a - prev > largest) largest = a - prev; low_map += (b < limit ? b : limit) - a; if (b > prev) prev = b; }
+                } else if (sscanf(line, "Rss: %llu kB", &kb) == 1) { if (a < 0x100000000ull) low_rss += kb; else high_rss += kb; }
+            }
+            fclose(f);
+            if (prev < limit && limit - prev > largest) largest = limit - prev;
+        }
+        uint64_t mapped, live; low_stats(&mapped, &live);
+        uint32_t main_stack = nguest_stacks ? stack_touched(0) : 0, other = 0;
+        for (int i = 1; i < nguest_stacks; i++) { uint32_t t = stack_touched(i); if (t > other) other = t; }
+        uint32_t su = 0, sl = 0; int refs = -1; uint32_t used[5] = { 0 };
+        if (image_base == 0x400000) {
+            static const uint32_t pools[5] = { 0xB74490, 0xB74494, 0xB7449C, 0xB744A8, 0xB744AC };
+            safe_read(0x8E4CB4, &su, 4); safe_read(0x8A5A80, &sl, 4);
+            for (int i = 0; i < 5; i++) {
+                uint32_t pool, q[3]; int8_t flags[8192];
+                if (!safe_read(pools[i], &pool, 4) || pool < 0x10000 || !safe_read(pool, q, 12) || q[2] > sizeof flags || !safe_read(q[1], flags, q[2])) continue;
+                for (uint32_t k = 0; k < q[2]; k++) used[i] += flags[k] >= 0;
+            }
+            uint32_t r; refs = 0;
+            if (safe_read(0xBA1768, &r, 4)) while (r >= 0x10000 && refs <= reference_records && safe_read(r, &r, 4)) refs++;
+        }
+        fprintf(out, "%llu,%.1f,%.1f,%.1f,%.1f,%.0f,%.1f,%.1f,%.1f,%u,%u,%d,%.1f,%.1f,%u,%u,%u,%u,%u,%d\n",
+                (unsigned long long)(time(NULL) - start_time), low_map / 1048576.0, low_rss / 1024.0, (limit - 0x10000 - low_map) / 1048576.0, largest / 1048576.0, limit / 1048576.0,
+                live / 1048576.0, high_rss / 1024.0, (low_rss + high_rss) / 1024.0, main_stack / 1024, other / 1024, nguest_stacks,
+                su / 1048576.0, sl / 1048576.0, used[0], used[1], used[2], used[3], used[4], refs);
+        fflush(out);
+        sleep(1);
+    }
+    return NULL;
+}
+static void memlog_start(void)
+{
+    const char *env = getenv("SA_MEMLOG"); char path[PATH_MAX];
+    if (env && *env && strcmp(env, "1")) snprintf(path, sizeof path, "%s", env);
+    else {
+        const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME"); char dir[PATH_MAX - 64]; struct tm tm; time_t now = time(NULL); localtime_r(&now, &tm);
+        if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/sa-loader", xdg); else snprintf(dir, sizeof dir, "%s/.local/share/sa-loader", home ? home : ".");
+        snprintf(path, sizeof path, "%s/memlog-%04d%02d%02d-%02d%02d%02d.csv", dir, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    }
+    FILE *out = fopen(path, "w");
+    if (!out) { LOG("memory log: cannot write %s", path); return; }
+    LOG("memory log: one line a second goes to %s", path);
+    pthread_t t; pthread_create(&t, NULL, memlog_thread, out); pthread_detach(t);
 }
 static void on_fault(int sig, siginfo_t *si, void *uc_)
 {
@@ -681,6 +752,10 @@ static void usage(const char *self, int code)
         "                       game in DIR; arguments after -- are passed on to it\n"
         "  -no-traffic-variety  let the game pick traffic cars its own way (the loader otherwise\n"
         "                       steers it away from models that are already on the road)\n"
+        "  -memlog              write one line a second about the game's memory (address space, heap,\n"
+        "                       stacks, streaming, pools) to ~/.local/share/sa-loader/memlog-<time>.csv\n"
+        "  -addrspace MB        keep the game inside MB megabytes of address space (2048 imitates a\n"
+        "                       32-bit Windows; the default is 3840)\n"
         "  --check-mods         list what each plugin in the mods folder needs that the loader\n"
         "                       lacks, without starting the game\n"
         "  --help, -help, /?    this text (quote '/?' in a shell)\n"
@@ -709,7 +784,7 @@ int main(int argc, char **argv)
     trace = getenv("SA_TRACE") != NULL;
     if (getenv("SA_STOCK_TRAFFIC")) traffic_variety = 0;
     saved_argv = argv;
-    int check_mods = 0, save_game = 0; const char *path = NULL, *dir_arg = getenv("SA_GAME_DIR");
+    int check_mods = 0, save_game = 0, memlog = getenv("SA_MEMLOG") != NULL; const char *path = NULL, *dir_arg = getenv("SA_GAME_DIR");
     int first_guest_arg = argc;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *o = a;
@@ -740,6 +815,12 @@ int main(int argc, char **argv)
             opt.reverb = (int)v + 1; i++;
         }
         else if (!strcmp(o, "check-mods")) check_mods = 1;
+        else if (!strcmp(o, "memlog")) memlog = 1;
+        else if (!strcmp(o, "addrspace")) {
+            int mb = number_arg(argc, argv, &i, argv[0]);
+            if (mb < 1024 || mb > 3840) { fprintf(stderr, "%s: -addrspace takes megabytes from 1024 to 3840\n\n", argv[0]); usage(argv[0], 2); }
+            low_set_limit((uint32_t)mb << 20); LOG("the game is kept below %d MiB of address space, as asked", mb);
+        }
         else if (!strcmp(o, "game") && i + 1 < argc) { path = argv[++i]; save_game = 1; }
         else if (!strcmp(o, "licenses") || !strcmp(o, "licences")) {
             if (bundle_notices) fputs(bundle_notices, stdout);
@@ -776,6 +857,7 @@ int main(int argc, char **argv)
         int n = sprintf(guest_cmdline, "\"C:\\GTASA\\%s\"", guest_exe_name);
         for (int i = first_guest_arg; i < argc; i++) n += sprintf(guest_cmdline + n, strchr(argv[i], ' ') || !*argv[i] ? " \"%s\"" : " %s", argv[i]);
     }
+    if (memlog) memlog_start();
     if (getenv("SA_PARENT_PID")) { pthread_t t; pthread_create(&t, NULL, watch_parent, (void *)(intptr_t)atoi(getenv("SA_PARENT_PID"))); pthread_detach(t); }
     unsetenv("SA_CMDLINE"); unsetenv("SA_GAME_DIR"); unsetenv("SA_PARENT_PID");
 
