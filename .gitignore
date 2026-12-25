@@ -1,0 +1,10 @@
+# Only the loader's own source is kept here: no game files, mods, downloads or build output.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/Makefile
+!/build-dynamic.sh
+!/build-static.sh
+!/src/
+!/tools/

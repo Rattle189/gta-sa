@@ -1,0 +1,687 @@
+/* sa-loader: maps a 32-bit Windows PE image into a 64-bit Linux process,
+ * binds its imports to host implementations, and runs it in a 32-bit
+ * compatibility-mode code segment. */
+#define _GNU_SOURCE
+#include "loader.h"
+#include <sys/auxv.h>
+#include <sys/time.h>
+#include <dlfcn.h>
+#include <asm/ldt.h>
+#include <asm/prctl.h>
+#include <fcntl.h>
+#include <libgen.h>
+#include <pthread.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+extern char thunk_blob_start[], thunk_blob_end[], thunk_disp[], thunk_in64[], thunk_ret64[];
+uint64_t call32(uint32_t fn, const uint32_t *args, int nargs, uint32_t fssel, uint32_t ret_stub);
+void run_on_stack(void *top, void (*fn)(void));
+
+int trace;
+uint32_t image_base, image_size;
+char game_dir[PATH_MAX];
+static uint32_t entry_point, ret_stub;
+static __thread uint32_t *cur_teb;
+static __thread uint32_t fs_sel;
+static __thread int depth;
+static __thread const void *cur_ctx;
+const void *call_ctx(void) { return cur_ctx; }
+
+struct bound { const struct import_def *def; uint32_t iat; };
+static struct bound *bound;
+static int nbound;
+
+void logf_(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    fputs("[sa] ", stderr); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
+    va_end(ap);
+}
+
+static void die(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    fputs("[sa] fatal: ", stderr); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
+    va_end(ap);
+    exit(1);
+}
+
+uint32_t *teb(void) { return cur_teb; }
+
+uint64_t guest_call(uint32_t fn, int nargs, ...)
+{
+    uint32_t args[16];
+    va_list ap; va_start(ap, nargs);
+    for (int i = 0; i < nargs; i++) args[i] = va_arg(ap, uint32_t);
+    va_end(ap);
+    return call32(fn, args, nargs, fs_sel, ret_stub);
+}
+
+/* The most recent import calls, kept for diagnostics (see dump_recent_calls). */
+#define RING 64
+static struct { const struct import_def *def; uint32_t ret, arg0, arg1; } ring[RING];
+static unsigned ring_pos;
+void dump_recent_calls(void)
+{
+    for (unsigned i = 0; i < RING; i++) {
+        unsigned s = (ring_pos + i) % RING;
+        if (ring[s].def) LOG("  recent: %s!%s(%#x, %#x, ...) from %#x", ring[s].def->dll, ring[s].def->name, ring[s].arg0, ring[s].arg1, ring[s].ret);
+    }
+}
+
+/* Called from thunk_in64 on the guest thread's stack. */
+struct call_out { uint32_t pop, has_fp; double fp; };
+static __thread struct call_out *cur_out;
+/* A handler whose Windows counterpart returns float or double calls this with the value. */
+void return_double(double v) { cur_out->has_fp = 1; cur_out->fp = v; }
+
+static uint64_t import_dispatch(uint32_t idx, uint32_t *args, struct call_out *out)
+{
+    uint32_t *pop = &out->pop;
+    struct call_out *saved_out = cur_out;
+    cur_out = out;
+    const struct import_def *d = bound[idx].def;
+    *pop = d->nargs < 0 ? 0 : d->nargs * 4;
+    if (trace || !d->fn) {
+        char buf[256]; int n = 0;
+        int na = d->nargs < 0 ? 4 : d->nargs;
+        for (int i = 0; i < na && n < 230; i++)
+            n += snprintf(buf + n, sizeof buf - n, "%s%#x", i ? ", " : "", args[i]);
+        buf[n] = 0;
+        LOG("%*s%s%s!%s(%s) from %#x", depth * 2, "", d->fn ? "" : "STUB ", d->dll, d->name, buf, args[-1]);
+    }
+    unsigned slot = __atomic_fetch_add(&ring_pos, 1, __ATOMIC_RELAXED) % RING;
+    ring[slot].def = d; ring[slot].ret = args[-1]; ring[slot].arg0 = args[0]; ring[slot].arg1 = args[1];
+    if (d->nargs == -2) die("guest called %s::%s, which has no definition yet", d->dll, d->name);
+    if (!d->fn) { cur_out = saved_out; return 0; }
+    depth++;
+    const void *saved = cur_ctx;
+    cur_ctx = d->ctx;
+    uint64_t r = d->fn(args);
+    cur_ctx = saved;
+    cur_out = saved_out;
+    depth--;
+    if (trace) LOG("%*s-> %#llx", depth * 2 + 2, "", (unsigned long long)r);
+    return r;
+}
+
+/* ---- PE mapping ------------------------------------------------------- */
+
+static uint8_t *file; static size_t file_size;
+#define RD16(o) (*(uint16_t *)(file + (o)))
+#define RD32(o) (*(uint32_t *)(file + (o)))
+
+/* Every table of functions the loader provides. The C runtime's many small DLL names count as one. */
+static const struct { const struct import_def *defs; const int *count; } def_tables[] = {
+    { gdi_defs, &gdi_def_count },                           /* first: replaces the older GDI placeholders */
+    { compat_defs, &compat_def_count },                     /* before the older tables, whose placeholders it replaces */
+    { import_defs, &import_def_count }, { extra_defs, &extra_def_count }, { bass_defs, &bass_def_count },
+    { ucrt_defs, &ucrt_def_count }, { net_defs, &net_def_count },
+};
+static const char *def_dll(const char *dll) { return !strncasecmp(dll, "api-ms-win-crt-", 15) ? "ucrt" : dll; }
+static const struct import_def *find_def(const char *dll, const char *name)
+{
+    for (size_t t = 0; t < sizeof def_tables / sizeof def_tables[0]; t++)
+        for (int i = 0; i < *def_tables[t].count; i++) {
+            const struct import_def *d = &def_tables[t].defs[i];
+            if (!strcasecmp(d->dll, def_dll(dll)) && !strcmp(d->name, name)) return d;
+        }
+    return NULL;
+}
+
+int import_available(const char *dll, const char *name)
+{
+    const struct import_def *d = find_def(dll, name);
+    return !d ? -1 : d->fn != NULL;
+}
+int import_dll_known(const char *dll)
+{
+    for (size_t t = 0; t < sizeof def_tables / sizeof def_tables[0]; t++)
+        for (int i = 0; i < *def_tables[t].count; i++)
+            if (!strcasecmp(def_tables[t].defs[i].dll, def_dll(dll))) return 1;
+    return 0;
+}
+static uint32_t stub_base; static int stub_cap = 16384;
+static pthread_mutex_t stub_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* ---- traffic variety -------------------------------------------------------------------------
+ * The game picks the model of each new traffic car from the car models it has loaded, weighted by
+ * each model's "frequency" number and nothing else, so the same common car comes up again and
+ * again. Once a second this lowers the weight of every model by how many of it are already on the
+ * road and restores it as they leave. Only that one number per model is touched: no game code,
+ * nothing that is saved. -no-traffic-variety (or SA_STOCK_TRAFFIC=1) leaves the game's own weights. */
+int traffic_variety = 1;
+void loader_frame_tick(void)
+{
+    static int16_t orig[212]; static uint8_t have[212]; static unsigned frames; static uint32_t last_ms;
+    if (!traffic_variety || image_base != 0x400000 || image_size < 0x200000) return;
+    if (++frames % 8) return;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint32_t now = (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+    if (now - last_ms < 1000) return;
+    last_ms = now;
+    uint32_t pool = *(uint32_t *)P(0xB74494);               /* vehicle pool: { objects, flags, size }, 2584 bytes each, model at +0x22 */
+    if (pool < 0x10000) return;
+    const uint32_t *vp = P(pool);
+    if (vp[0] < 0x10000 || vp[1] < 0x10000 || vp[2] > 4096) return;
+    uint8_t count[212] = { 0 };
+    const int8_t *fl = P(vp[1]);
+    for (uint32_t k = 0; k < vp[2]; k++) {
+        if (fl[k] < 0) continue;
+        unsigned id = *(uint16_t *)((uint8_t *)P(vp[0]) + k * 2584 + 0x22);
+        if (id >= 400 && id <= 611 && count[id - 400] < 255) count[id - 400]++;
+    }
+    const uint32_t *models = P(0xA9B0C8);                   /* model table; a vehicle model keeps its frequency at +0x52 */
+    for (int i = 0; i < 212; i++) {
+        if (models[400 + i] < 0x10000) continue;
+        int16_t *freq = (int16_t *)((uint8_t *)P(models[400 + i]) + 0x52);
+        if (!have[i]) { orig[i] = *freq; have[i] = 1; }
+        if (orig[i] <= 0) continue;                         /* a model the game never picks stays that way */
+        int w = orig[i] * 4 / (1 + 3 * count[i]);           /* none on the road: 4x; one: 1x; two: about half; ... */
+        *freq = (int16_t)(w < 1 ? 1 : w);
+    }
+}
+
+/* San Andreas 1.0 US sizes its pools with plain numbers in the routine that creates them. Two of
+ * them are too small once a mod puts more people on the street than the game ever did: every
+ * person needs about five "task" slots and the game has 500, so near 95 people the next task has
+ * nowhere to go and the game crashes. Each number is only changed if the expected instruction is
+ * there, so another version of the game, or a limit adjuster that got there first, is left alone.
+ * SA_STOCK_LIMITS=1 keeps the game's own sizes. */
+static void raise_game_limits(void)
+{
+    static const struct { uint32_t at, was, now; const char *what; } limits[] = {
+        { 0x55113e, 500, 2000, "tasks" },
+        { 0x551176, 200, 800, "events" },
+    };
+    /* One structure per loaded vehicle model, 50 in the game: "push 50" with a one-byte operand, so 127 is the most it can say. */
+    if (image_base == 0x400000 && image_size >= 0x200000 && !getenv("SA_STOCK_LIMITS")) {
+        uint8_t *q = P(0x5b8fe3);
+        if (q[0] == 0x6a && q[1] == 50) { q[1] = 127; LOG("room for vehicle structures raised from 50 to 127"); }
+    }
+    if (image_base != 0x400000 || image_size < 0x200000 || getenv("SA_STOCK_LIMITS")) return;
+    for (size_t i = 0; i < sizeof limits / sizeof limits[0]; i++) {
+        uint8_t *q = P(limits[i].at); uint32_t v; memcpy(&v, q + 1, 4);
+        if (q[0] != 0x68 || v != limits[i].was) continue;           /* push <count> */
+        memcpy(q + 1, &limits[i].now, 4);
+        LOG("room for %s raised from %u to %u", limits[i].what, limits[i].was, limits[i].now);
+    }
+}
+
+/* A few Windows functions are so small and called so often (the game's C runtime asks for its
+ * per-thread data on every rand() call, through three of them) that they are given as plain
+ * 32-bit code, with no switch into the loader at all. They work on the thread block that FS
+ * points at: the last error at +0x34 and the thread-local slots at +0xe10. */
+static uint32_t fast_code[4];
+static void setup_fast_calls(uint8_t *at)
+{
+    static const uint8_t get_error[] = { 0x64, 0xa1, 0x34, 0, 0, 0, 0xc3 };
+    static const uint8_t set_error[] = { 0x8b, 0x44, 0x24, 0x04, 0x64, 0xa3, 0x34, 0, 0, 0, 0xc2, 0x04, 0 };
+    static const uint8_t tls_get[] = { 0x8b, 0x4c, 0x24, 0x04, 0x83, 0xf9, 0x40, 0x73, 0x16, 0x64, 0x8b, 0x04, 0x8d, 0x10, 0x0e, 0, 0,
+                                       0x64, 0xc7, 0x05, 0x34, 0, 0, 0, 0, 0, 0, 0, 0xc2, 0x04, 0, 0x31, 0xc0, 0xc2, 0x04, 0 };
+    static const uint8_t tls_set[] = { 0x8b, 0x4c, 0x24, 0x04, 0x83, 0xf9, 0x40, 0x73, 0x14, 0x8b, 0x44, 0x24, 0x08, 0x64, 0x89, 0x04, 0x8d, 0x10, 0x0e, 0, 0,
+                                       0xb8, 1, 0, 0, 0, 0xc2, 0x08, 0, 0x31, 0xc0, 0xc2, 0x08, 0 };
+    const struct { const uint8_t *code; size_t size; } all[4] = { { get_error, sizeof get_error }, { set_error, sizeof set_error }, { tls_get, sizeof tls_get }, { tls_set, sizeof tls_set } };
+    for (int i = 0; i < 4; i++) { memcpy(at, all[i].code, all[i].size); fast_code[i] = G(at); at += 64; }
+}
+static uint32_t fast_call_for(const struct import_def *d)
+{
+    static const char *const names[4] = { "GetLastError", "SetLastError", "TlsGetValue", "TlsSetValue" };
+    if (trace || !fast_code[0] || strcasecmp(d->dll, "KERNEL32.dll")) return 0;
+    for (int i = 0; i < 4; i++) if (!strcmp(d->name, names[i])) return fast_code[i];
+    return 0;
+}
+
+static uint32_t make_stub(const struct import_def *d, uint32_t iat)
+{
+    uint32_t fast = fast_call_for(d);
+    if (fast) return fast;
+    if (nbound == stub_cap) die("too many imports");
+    uint8_t *s = P(stub_base + nbound * 12);
+    s[0] = 0x68; memcpy(s + 1, &nbound, 4);                  /* push idx */
+    uint32_t in64 = stub_base - 4096 + (thunk_in64 - thunk_blob_start);
+    s[5] = 0xea; memcpy(s + 6, &in64, 4); s[10] = 0x33; s[11] = 0;   /* jmp far 0x33:in64 */
+    bound[nbound].def = d; bound[nbound].iat = iat;
+    nbound++;
+    return G(s);
+}
+
+uint32_t import_stub_for(const char *dll, const char *name)
+{
+    const struct import_def *d = find_def(dll, name);
+    if (!d) return 0;
+    pthread_mutex_lock(&stub_lock);
+    uint32_t r = 0;
+    for (int i = 0; i < nbound && !r; i++)
+        if (bound[i].def == d) r = stub_base + i * 12;
+    if (!r) r = make_stub(d, 0);
+    pthread_mutex_unlock(&stub_lock);
+    return r;
+}
+
+/* Make a host function callable from guest code (stdcall, or cdecl if nargs < 0). */
+uint32_t export_fn(const char *owner, const char *name, int nargs, import_fn fn, const void *ctx)
+{
+    struct import_def *d = malloc(sizeof *d);
+    d->dll = owner; d->name = name; d->nargs = nargs; d->fn = fn; d->ctx = ctx;
+    pthread_mutex_lock(&stub_lock);
+    uint32_t r = make_stub(d, 0);
+    pthread_mutex_unlock(&stub_lock);
+    return r;
+}
+
+static int missing;
+static uint32_t main_tls_callbacks;
+
+static void bind_thunks(const char *dll, uint32_t ilt, uint32_t iat)
+{
+    uint32_t *lookup = P(image_base + ilt), *slots = P(image_base + iat);
+    for (int i = 0; lookup[i]; i++) {
+        char ord[16]; const char *name;
+        if (lookup[i] & 0x80000000u) { snprintf(ord, sizeof ord, "#%u", lookup[i] & 0xffff); name = ord; }
+        else name = (char *)P(image_base + lookup[i] + 2);
+        const struct import_def *d = find_def(dll, name);
+        if (!d) { LOG("no definition for %s!%s", dll, name); missing++; continue; }
+        slots[i] = make_stub(d, image_base + iat + 4 * i);
+    }
+}
+
+static void map_image(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) die("cannot open %s", path);
+    file_size = lseek(fd, 0, SEEK_END);
+    file = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (file == MAP_FAILED || file_size < 0x200 || RD16(0) != 0x5a4d) die("not a PE file");
+    uint32_t pe = RD32(0x3c), opt = pe + 24;
+    if (RD32(pe) != 0x4550 || RD16(pe + 4) != 0x14c || RD16(opt) != 0x10b) die("not a 32-bit x86 PE image");
+    int nsec = RD16(pe + 6);
+    image_base = RD32(opt + 28); image_size = RD32(opt + 56);
+    entry_point = image_base + RD32(opt + 16);
+    if (!low_map(image_size, image_base)) die("cannot map image at %#x", image_base);
+    memcpy(P(image_base), file, RD32(opt + 60));             /* headers */
+    uint32_t sec = opt + RD16(pe + 20);
+    for (int i = 0; i < nsec; i++, sec += 40) {
+        uint32_t va = RD32(sec + 12), rsz = RD32(sec + 16), raw = RD32(sec + 20), vsz = RD32(sec + 8);
+        if (rsz > vsz && vsz) rsz = vsz;
+        if (raw + rsz > file_size || va + rsz > image_size) die("bad section %d", i);
+        memcpy(P(image_base + va), file + raw, rsz);
+        if (trace) LOG("section %-8.8s -> %#x (%#x bytes)", file + sec, image_base + va, vsz);
+    }
+    /* static imports */
+    for (uint32_t *d = P(image_base + RD32(opt + 96 + 8)); RD32(opt + 96 + 8) && d[3]; d += 5)
+        bind_thunks(P(image_base + d[3]), d[0] ? d[0] : d[4], d[4]);
+    /* delay imports: bind eagerly instead of going through the image's own helper */
+    for (uint32_t *d = P(image_base + RD32(opt + 96 + 8 * 13)); RD32(opt + 96 + 8 * 13) && d[1]; d += 8) {
+        uint32_t fix = (d[0] & 1) ? 0 : image_base;
+        bind_thunks(P(image_base + d[1] - fix), d[4] - fix, d[3] - fix);
+    }
+    if (missing) die("%d imports have no definition", missing);
+    if (RD32(opt + 96 + 8 * 9)) {                            /* thread-local data of the program itself */
+        uint32_t t = image_base + RD32(opt + 96 + 8 * 9);
+        module_main_tls(t);
+        main_tls_callbacks = *(uint32_t *)P(t + 12);
+    }
+    LOG("mapped %s at %#x-%#x, entry %#x, %d imports bound", path, image_base, image_base + image_size, entry_point, nbound);
+}
+
+/* ---- thread environment ----------------------------------------------- */
+
+static void setup_thunks(void)
+{
+    uint8_t *page = low_map(4096 + stub_cap * 12, 0);
+    if (!page) die("no low memory for thunks");
+    memcpy(page, thunk_blob_start, thunk_blob_end - thunk_blob_start);
+    /* Every call from the game into the loader has to put the host's thread pointer back. The
+     * portable way is a system call; where the processor and kernel allow it, the one-instruction
+     * way (wrfsbase) replaces it, which matters when the game makes such calls by the hundred
+     * thousand per frame. */
+    if ((getauxval(AT_HWCAP2) & 2) && !getenv("SA_NO_FSGSBASE")) {
+        static const uint8_t slow[12] = { 0xbf, 0x02, 0x10, 0, 0, 0xb8, 0x9e, 0, 0, 0, 0x0f, 0x05 };   /* mov $ARCH_SET_FS,%edi; mov $158,%eax; syscall */
+        static const uint8_t fast[12] = { 0xf3, 0x48, 0x0f, 0xae, 0xd6, 0x0f, 0x1f, 0x80, 0, 0, 0, 0 };   /* wrfsbase %rsi; 7-byte nop */
+        int patched = 0;
+        for (uint8_t *q = page; q + 12 <= page + (thunk_blob_end - thunk_blob_start); q++)
+            if (!memcmp(q, slow, 12)) { memcpy(q, fast, 12); patched++; }
+        if (trace) LOG("fast thread-pointer switch in %d places", patched);
+    }
+    *(uint64_t *)(page + (thunk_disp - thunk_blob_start)) = (uint64_t)import_dispatch;
+    uint8_t *r = page + 4096 - 16;                            /* return stub for call32 */
+    uint32_t ret64 = G(page) + (thunk_ret64 - thunk_blob_start);
+    r[0] = 0xea; memcpy(r + 1, &ret64, 4); r[5] = 0x33; r[6] = 0;
+    ret_stub = G(r);
+    if (!getenv("SA_NO_FAST_CALLS")) setup_fast_calls(page + 2048);
+    stub_base = G(page) + 4096;
+    bound = calloc(stub_cap, sizeof *bound);
+}
+
+static void setup_teb(uint32_t stack_top, uint32_t stack_bottom)
+{
+    static int next_ldt = 1;
+    uint32_t *t = low_map(0x3000, 0);
+    uint32_t *peb = (uint32_t *)((char *)t + 0x2000);
+    uint64_t hostfs;
+    syscall(SYS_arch_prctl, ARCH_GET_FS, &hostfs);
+    t[0] = 0xffffffff;                      /* SEH chain end */
+    t[1] = stack_top; t[2] = stack_bottom;
+    t[6] = G(t);                            /* self */
+    t[8] = getpid(); t[9] = syscall(SYS_gettid);
+    t[12] = G(peb);
+    peb[2] = image_base;
+    *(uint64_t *)((char *)t + 0x1000) = hostfs;
+    struct user_desc d = { .entry_number = __atomic_fetch_add(&next_ldt, 1, __ATOMIC_RELAXED),
+                           .base_addr = G(t), .limit = 0xfffff, .seg_32bit = 1,
+                           .limit_in_pages = 1, .useable = 1 };
+    if (syscall(SYS_modify_ldt, 0x11, &d, sizeof d)) die("modify_ldt failed; the kernel must allow 32-bit segments");
+    cur_teb = t;
+    fs_sel = (d.entry_number << 3) | 7;
+}
+
+static __thread void (*thread_fn)(void *);
+static __thread void *thread_arg;
+static void thread_tramp(void) { thread_fn(thread_arg); }
+
+/* Give the calling host thread a guest stack, TEB and FS selector, then run fn on that stack. */
+void guest_thread_run(void (*fn)(void *), void *arg, size_t stack_size)
+{
+    if (stack_size < (1u << 20)) stack_size = 1u << 20;
+    char *stack = low_map(stack_size, 0);
+    if (!stack) die("no memory for a guest stack");
+    setup_teb(G(stack + stack_size), G(stack));
+    module_tls_attach();
+    thread_fn = fn; thread_arg = arg;
+    run_on_stack(stack + stack_size - 64, thread_tramp);
+}
+
+static void on_fault(int sig, siginfo_t *si, void *uc_)
+{
+    /* FS may still be the guest selector, whose base is the TEB: restore the host TLS base first. */
+    unsigned sel; uint64_t hostfs;
+    __asm__ volatile("mov %%fs, %0" : "=r"(sel));
+    if (sel) {
+        __asm__ volatile("mov %%fs:0x1000, %0" : "=r"(hostfs));
+        __asm__ volatile("syscall" : : "a"((long)SYS_arch_prctl), "D"((long)ARCH_SET_FS), "S"(hostfs) : "rcx", "r11", "memory");
+    }
+    ucontext_t *uc = uc_; greg_t *g = uc->uc_mcontext.gregs;
+    fprintf(stderr, "[sa] signal %d at ip=%#llx cs=%#llx addr=%p\n"
+            "[sa] eax=%08llx ebx=%08llx ecx=%08llx edx=%08llx esi=%08llx edi=%08llx ebp=%08llx esp=%08llx\n",
+            sig, g[REG_RIP], g[REG_CSGSFS] & 0xffff, si->si_addr, g[REG_RAX], g[REG_RBX], g[REG_RCX],
+            g[REG_RDX], g[REG_RSI], g[REG_RDI], g[REG_RBP], g[REG_RSP]);
+    if ((g[REG_CSGSFS] & 0xffff) == 0x23 && g[REG_RSP] < 0xfffffff0u) {
+        uint32_t *sp = (uint32_t *)g[REG_RSP];
+        fprintf(stderr, "[sa] stack:");
+        for (int i = 0; i < 12; i++) fprintf(stderr, " %08x", sp[i]);
+        fputc('\n', stderr);
+    }
+    _exit(128 + sig);
+}
+
+char guest_exe_name[PATH_MAX] = "gta_sa.exe";
+static char *guest_cmdline;
+static int plain_program;                     /* not the game: a helper program run on its own, without plugins */
+const char *loader_cmdline(void) { return guest_cmdline; }
+
+static void start_guest(void *unused)
+{
+    for (uint32_t c = main_tls_callbacks; c && *(uint32_t *)P(c); c += 4) guest_call(*(uint32_t *)P(c), 3, image_base, 1, 0);
+    if (!plain_program) { raise_game_limits(); module_load_plugins(); }
+    LOG("entering guest entry point %#x in 32-bit mode", entry_point);
+    uint64_t r = guest_call(entry_point, 0);
+    LOG("guest entry point returned %#x", (uint32_t)r);
+}
+
+/* A helper program started by the game leaves when the game is gone, however the game ended. */
+static void *watch_parent(void *arg)
+{
+    pid_t parent = (pid_t)(intptr_t)arg;
+    while (getppid() == parent) sleep(1);
+    _exit(0);
+}
+
+
+/* ---- SA_PROFILE=1: a sampling profiler, reported with the frame rate lines of SA_FPS ---- */
+#define NSAMP 65536
+static uint64_t samples[NSAMP]; static volatile unsigned nsamp;
+static void on_prof(int sig, siginfo_t *si, void *uc_)
+{
+    ucontext_t *uc = uc_; greg_t *g = uc->uc_mcontext.gregs;
+    unsigned i = __atomic_fetch_add(&nsamp, 1, __ATOMIC_RELAXED);
+    if (i < NSAMP) samples[i] = (uint64_t)g[REG_RIP] | ((g[REG_CSGSFS] & 0xffff) == 0x23 ? 1ull << 63 : 0);
+}
+static int cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+/* SA_POOLS=1 (with SA_FPS=1): how full the game's fixed-size object pools are. The addresses are
+ * the widely documented pool pointers of San Andreas 1.0 US; each pool is { objects, flags, size },
+ * and a flag byte with its top bit clear marks a slot in use. */
+/* The game keeps a fixed list of 3000 records of "this pointer refers to that entity", so it can clear the
+ * pointers when the entity is deleted. Free records hang off the pointer at 0xBA1768 (SA 1.0 US). When none
+ * is left a new pointer goes unrecorded, and is left dangling once its entity is deleted. */
+static int free_references(void)
+{
+    if (image_base != 0x400000) return -1;
+    int n = 0;
+    for (uint32_t r = *(uint32_t *)P(0xBA1768); r >= 0x10000 && n < 3001; r = *(uint32_t *)P(r)) n++;
+    return n;
+}
+static void pools_report(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("SA_POOLS") != NULL && image_base == 0x400000;
+    if (!on) return;
+    static const struct { uint32_t at; const char *name; } pools[] = {
+        { 0xB74490, "peds" }, { 0xB74494, "vehicles" }, { 0xB7449C, "objects" }, { 0xB744A4, "collision models" }, { 0xB744A8, "tasks" },
+        { 0xB744AC, "events" }, { 0xB744B0, "point routes" }, { 0xB744B8, "node routes" }, { 0xB744BC, "task allocators" },
+        { 0xB744C0, "ped minds" }, { 0xB744C4, "ped attractors" }, { 0xB4E680, "vehicle structures" },
+    };
+    char line[512]; int n = 0;
+    for (size_t i = 0; i < sizeof pools / sizeof pools[0]; i++) {
+        uint32_t pool = *(uint32_t *)P(pools[i].at);
+        if (pool < 0x10000) continue;
+        const uint32_t *q = P(pool); uint32_t size = q[2], used = 0;
+        if (q[1] < 0x10000 || size > 1000000) continue;
+        const int8_t *flags = P(q[1]);
+        for (uint32_t k = 0; k < size; k++) used += flags[k] >= 0;
+        n += snprintf(line + n, sizeof line - n, "%s%s %u/%u", n ? ", " : "", pools[i].name, used, size);
+    }
+    if (n) fprintf(stderr, "[sa] pools: %s; entity reference records free %d of 3000\n", line, free_references());
+    /* streaming: memory in use and allowed (the documented counters of 1.0 US), in MiB */
+    /* loaded models: the streaming table has 20 bytes per model with its load state at +0x10 (1 = in memory);
+     * models 400 to 611 are vehicles, 7 to 288 ordinary pedestrians */
+    { const char *want = getenv("SA_VEHICLE_MODELS");      /* experiment: how many vehicle models the game tries to keep loaded */
+      if (want && *(uint32_t *)P(0x8A5A84) == 22) *(uint32_t *)P(0x8A5A84) = (uint32_t)atoi(want); }
+    const uint8_t *info = P(0x8E4CC0); int cars = 0, peds = 0;
+    static uint8_t ever[212], before[212]; int distinct = 0, changed = 0;
+    for (int id = 400; id <= 611; id++) {
+        int in = info[id * 20 + 0x10] == 1;
+        cars += in; ever[id - 400] |= in; distinct += ever[id - 400];
+        changed += in && !before[id - 400]; before[id - 400] = in;
+    }
+    {   /* which models are on the road: the vehicle pool has 2584-byte entries with the model number at +0x22 */
+        const uint32_t *vp = P(*(uint32_t *)P(0xB74494)); char list[700]; int n = 0;
+        if (vp && vp[0] > 0x10000) {
+            const int8_t *fl = P(vp[1]);
+            for (uint32_t k = 0; k < vp[2] && n < 680; k++)
+                if (fl[k] >= 0) n += snprintf(list + n, sizeof list - n, " %u", *(uint16_t *)((uint8_t *)P(vp[0]) + k * 2584 + 0x22));
+            list[n] = 0;
+            fprintf(stderr, "[sa] on the road:%s\n", list);
+        }
+    }
+    fprintf(stderr, "[sa] vehicle models: %d new since the last report, %d different ones seen so far\n", changed, distinct);
+    for (int id = 7; id <= 288; id++) peds += info[id * 20 + 0x10] == 1;
+    fprintf(stderr, "[sa] streaming: %.1f of %.1f MiB; %d vehicle models loaded (wanted: %u), %d pedestrian models\n",
+            *(uint32_t *)P(0x8E4CB4) / 1048576.0, *(uint32_t *)P(0x8A5A80) / 1048576.0, cars, *(uint32_t *)P(0x8A5A84), peds);
+}
+void profile_report(void)
+{
+    pools_report();
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("SA_PROFILE") != NULL;
+        if (on) {
+            struct sigaction sa = { .sa_sigaction = on_prof, .sa_flags = SA_SIGINFO | SA_RESTART };
+            sigaction(SIGPROF, &sa, NULL);
+            struct itimerval it = { { 0, 2000 }, { 0, 2000 } };
+            setitimer(ITIMER_PROF, &it, NULL);
+        }
+        return;
+    }
+    if (!on) return;
+    unsigned n = nsamp < NSAMP ? nsamp : NSAMP, guest = 0;
+    if (!n) return;
+    static struct { char name[96]; unsigned count; } top[4096]; int ntop = 0;
+    for (unsigned i = 0; i < n; i++) {
+        char name[96]; uint64_t v = samples[i];
+        if (v >> 63) { guest++; uint32_t off; const char *m = module_containing((uint32_t)v, &off); if (m) snprintf(name, sizeof name, "%s+%#x", m, off & ~0x3fu); else snprintf(name, sizeof name, "guest %#x", (uint32_t)v & ~0x3fu); }
+        else { Dl_info d = { 0 }; if (!dladdr((void *)v, &d)) memset(&d, 0, sizeof d); if (d.dli_sname) snprintf(name, sizeof name, "%s", d.dli_sname); else if (d.dli_fname) snprintf(name, sizeof name, "%s+%#lx", strrchr(d.dli_fname, '/') ? strrchr(d.dli_fname, '/') + 1 : d.dli_fname, (unsigned long)(v - (uint64_t)d.dli_fbase) & ~0xffful); else snprintf(name, sizeof name, "host %#lx", (unsigned long)v & ~0xffful); }
+        int k = 0; for (; k < ntop && strcmp(top[k].name, name); k++) ;
+        if (k == ntop) { if (ntop == 4096) continue; strcpy(top[ntop].name, name); top[ntop++].count = 0; }
+        top[k].count++;
+    }
+    fprintf(stderr, "[sa] profile: %u samples, %u%% in game or plugin code\n", n, guest * 100 / n);
+    for (int r = 0; r < 14; r++) {
+        int best = -1; for (int k = 0; k < ntop; k++) if (top[k].count && (best < 0 || top[k].count > top[best].count)) best = k;
+        if (best < 0) break;
+        fprintf(stderr, "[sa]   %5.1f%%  %s\n", top[best].count * 100.0 / n, top[best].name); top[best].count = 0;
+    }
+    (void)cmp_u64;
+    nsamp = 0;
+}
+
+struct options opt;
+static char **saved_argv;
+void loader_restart(void)
+{
+    setenv("SA_RESTARTED", "1", 1);
+    execv("/proc/self/exe", saved_argv);
+    die("cannot restart the loader");
+}
+
+static void usage(const char *self, int code)
+{
+    fprintf(code ? stderr : stdout,
+        "usage: %s [options] /path/to/gta_sa.exe\n"
+        "\n"
+        "  -fullscreen          fill the screen (borderless; the display mode is not changed)\n"
+        "  -opengl              draw with the loader's own OpenGL 3.3 renderer instead of DXVK (unfinished;\n"
+        "                       used by itself when the graphics card has no Vulkan that DXVK accepts)\n"
+        "  -fps N               hold the game to N frames per second, evenly paced (its physics\n"
+        "                       misbehave at high frame rates; 60 is a good value)\n"
+        "  -windowed            run in a window (default)\n"
+        "  -width N, -w N       resolution for this run, together with -height\n"
+        "  -height N, -h N\n"
+        "  -colormode 16|32     colour depth for this run\n"
+        "  -reverb N            strength of the indoor reverb in percent (default 100, 0 turns it off)\n"
+        "  -gamedir DIR         run a helper program (such as a mod's server) that belongs to the\n"
+        "                       game in DIR; arguments after -- are passed on to it\n"
+        "  -no-traffic-variety  let the game pick traffic cars its own way (the loader otherwise\n"
+        "                       steers it away from models that are already on the road)\n"
+        "  --check-mods         list what each plugin in the mods folder needs that the loader\n"
+        "                       lacks, without starting the game\n"
+        "  --help, -help, /?    this text (quote '/?' in a shell)\n"
+        "\n"
+        "Options may be written with one or two dashes and may come before or after the path.\n"
+        "Without them the game uses the resolution chosen in its own display options.\n"
+        "San Andreas 1.0 itself only accepts 4:3, 5:4, 5:3 and 16:10 sizes (1280x960, 1280x1024,\n"
+        "1280x800, 1680x1050 ...); with any other it falls back to 800x600. With -fullscreen the\n"
+        "picture is stretched to the screen.\n"
+        "Settings and saves are kept in ~/.local/share/sa-loader.\n"
+        "\n"
+        "With thanks to Amelia, who tests everything first and breaks it best.\n", self);
+    exit(code);
+}
+static int number_arg(int argc, char **argv, int *i, const char *self)
+{
+    char *end; long v = *i + 1 < argc ? strtol(argv[*i + 1], &end, 10) : 0;
+    if (*i + 1 >= argc || *end || v <= 0 || v > 16384) { fprintf(stderr, "%s: %s needs a number\n\n", self, argv[*i]); usage(self, 2); }
+    (*i)++;
+    return (int)v;
+}
+
+int main(int argc, char **argv)
+{
+    trace = getenv("SA_TRACE") != NULL;
+    if (getenv("SA_STOCK_TRAFFIC")) traffic_variety = 0;
+    saved_argv = argv;
+    int check_mods = 0; const char *path = NULL, *dir_arg = getenv("SA_GAME_DIR");
+    int first_guest_arg = argc;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i], *o = a;
+        if (!strcmp(a, "--")) { first_guest_arg = i + 1; break; }
+        if (!strcmp(a, "/?")) usage(argv[0], 0);
+        if (*a != '-') {
+            if (path) { fprintf(stderr, "%s: more than one executable given (%s and %s)\n\n", argv[0], path, a); usage(argv[0], 2); }
+            path = a; continue;
+        }
+        o += o[1] == '-' ? 2 : 1;
+        if (!strcmp(o, "help") || !strcmp(o, "?")) usage(argv[0], 0);
+        else if (!strcmp(o, "h") && (i + 1 >= argc || argv[i + 1][0] < '0' || argv[i + 1][0] > '9')) usage(argv[0], 0);   /* -h alone asks for help */
+        else if (!strcmp(o, "fullscreen")) opt.fullscreen = 1;
+        else if (!strcmp(o, "windowed")) opt.fullscreen = 0;
+        else if (!strcmp(o, "opengl")) opt.opengl = 1;
+        else if (!strcmp(o, "vulkan")) opt.opengl = 0;
+        else if (!strcmp(o, "fps")) opt.fps = number_arg(argc, argv, &i, argv[0]);
+        else if (!strcmp(o, "gamedir") && i + 1 < argc) dir_arg = argv[++i];
+        else if (!strcmp(o, "width") || !strcmp(o, "w")) opt.width = number_arg(argc, argv, &i, argv[0]);
+        else if (!strcmp(o, "height") || !strcmp(o, "h")) opt.height = number_arg(argc, argv, &i, argv[0]);
+        else if (!strcmp(o, "colormode") || !strcmp(o, "colourmode")) {
+            opt.depth = number_arg(argc, argv, &i, argv[0]);
+            if (opt.depth != 16 && opt.depth != 32) { fprintf(stderr, "%s: -colormode takes 16 or 32\n\n", argv[0]); usage(argv[0], 2); }
+        }
+        else if (!strcmp(o, "reverb")) {
+            char *end; long v = i + 1 < argc ? strtol(argv[i + 1], &end, 10) : -1;
+            if (i + 1 >= argc || *end || v < 0 || v > 1000) { fprintf(stderr, "%s: -reverb takes a percentage from 0 to 1000\n\n", argv[0]); usage(argv[0], 2); }
+            opt.reverb = (int)v + 1; i++;
+        }
+        else if (!strcmp(o, "check-mods")) check_mods = 1;
+        else if (!strcmp(o, "no-traffic-variety")) traffic_variety = 0;
+        else { fprintf(stderr, "%s: unknown option %s\n\n", argv[0], a); usage(argv[0], 2); }
+    }
+    if (check_mods) {
+        if (path && realpath(path, game_dir)) dirname(game_dir);     /* libraries may also sit in the game folder */
+        exit(module_check_plugins() ? 1 : 0);
+    }
+    if (!path) usage(argv[0], 2);
+    if (!opt.width != !opt.height) { fprintf(stderr, "%s: -width and -height must be given together\n\n", argv[0]); usage(argv[0], 2); }
+    if (opt.width && (opt.width < 640 || opt.height < 480)) { fprintf(stderr, "%s: the game needs at least 640x480\n\n", argv[0]); usage(argv[0], 2); }
+    char exe[PATH_MAX];
+    if (!realpath(path, exe)) die("cannot resolve %s", path);
+    strcpy(game_dir, exe); dirname(game_dir);
+    if (dir_arg) {                                           /* a helper program that lives in the game's or the mods folder */
+        char mods[PATH_MAX]; loader_mods_dir(mods, sizeof mods);
+        if (!realpath(dir_arg, game_dir)) die("cannot resolve %s", dir_arg);
+        size_t g = strlen(game_dir), m = strlen(mods);
+        const char *rel = !strncmp(exe, game_dir, g) && exe[g] == '/' ? exe + g + 1 : !strncmp(exe, mods, m) && exe[m] == '/' ? exe + m + 1 : strrchr(exe, '/') + 1;
+        snprintf(guest_exe_name, PATH_MAX, "%s", rel);
+        for (char *c = guest_exe_name; *c; c++) if (*c == '/') *c = '\\';
+        plain_program = 1;
+    }
+    if (getenv("SA_CMDLINE")) guest_cmdline = strdup(getenv("SA_CMDLINE"));
+    else {
+        size_t cap = 64 + strlen(guest_exe_name); for (int i = first_guest_arg; i < argc; i++) cap += strlen(argv[i]) + 3;
+        guest_cmdline = malloc(cap);
+        int n = sprintf(guest_cmdline, "\"C:\\GTASA\\%s\"", guest_exe_name);
+        for (int i = first_guest_arg; i < argc; i++) n += sprintf(guest_cmdline + n, strchr(argv[i], ' ') || !*argv[i] ? " \"%s\"" : " %s", argv[i]);
+    }
+    if (getenv("SA_PARENT_PID")) { pthread_t t; pthread_create(&t, NULL, watch_parent, (void *)(intptr_t)atoi(getenv("SA_PARENT_PID"))); pthread_detach(t); }
+    unsetenv("SA_CMDLINE"); unsetenv("SA_GAME_DIR"); unsetenv("SA_PARENT_PID");
+
+    static char altstack[1 << 16];
+    stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack };
+    sigaltstack(&ss, NULL);
+    struct sigaction sa = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK };
+    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL); sigaction(SIGFPE, &sa, NULL); sigaction(SIGTRAP, &sa, NULL);
+
+    setup_thunks();
+    map_image(exe);
+    guest_thread_run(start_guest, NULL, 8u << 20);
+    return 0;
+}

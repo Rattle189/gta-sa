@@ -1,0 +1,426 @@
+/* Loading of additional 32-bit Windows libraries next to the game: plugins
+ * (.asi) and the DLLs they bring along. A library is mapped below 4 GiB,
+ * relocated if its preferred address is taken, linked against the loader's
+ * own implementations of the Windows API and against other loaded libraries,
+ * and its entry point is called like Windows would.
+ *
+ * What a library imports and the loader does not have becomes a stub that
+ * stops with the function's name when it is actually called, so a plugin
+ * that never reaches a missing function still works. */
+#define _GNU_SOURCE
+#include "loader.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct module {
+    char name[64], path[PATH_MAX];           /* file name as given, host path */
+    char rel[300];                           /* where it sits inside the game folder, Windows style: scripts\Some.asi */
+    uint32_t base, size, entry, exports, exports_size;
+    uint32_t tls_start, tls_end, tls_zero, tls_index;   /* static thread-local data, if any */
+    int has_tls, missing;
+};
+static struct module mods[64];
+static int nmods;
+static pthread_mutex_t mod_lock = PTHREAD_MUTEX_INITIALIZER;   /* recursive: imports load further libraries */
+static pthread_once_t mod_once = PTHREAD_ONCE_INIT;
+static void mod_init(void)
+{
+    pthread_mutexattr_t at; pthread_mutexattr_init(&at); pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&mod_lock, &at);
+}
+
+#define R16(b, o) (*(uint16_t *)P((b) + (o)))
+#define R32(b, o) (*(uint32_t *)P((b) + (o)))
+
+static void base_name(const char *name, char *out, size_t size)   /* "C:\x\Foo.DLL" -> "foo" */
+{
+    const char *s = name, *p;
+    for (p = name; *p; p++) if (*p == '\\' || *p == '/') s = p + 1;
+    snprintf(out, size, "%s", s);
+    char *dot = strrchr(out, '.');
+    if (dot && (!strcasecmp(dot, ".dll") || !strcasecmp(dot, ".asi"))) *dot = 0;
+    for (char *c = out; *c; c++) *c = tolower((unsigned char)*c);
+}
+static struct module *find_module(const char *name)
+{
+    char want[64], have[64]; base_name(name, want, sizeof want);
+    for (int i = 0; i < nmods; i++) { base_name(mods[i].name, have, sizeof have); if (!strcmp(want, have)) return &mods[i]; }
+    return NULL;
+}
+static struct module *module_at(uint32_t base)
+{
+    for (int i = 0; i < nmods; i++) if (mods[i].base == base) return &mods[i];
+    return NULL;
+}
+uint32_t module_find(const char *name) { struct module *m = find_module(name); return m ? m->base : 0; }
+int module_is_loaded(uint32_t base) { return module_at(base) != NULL; }
+const char *module_file_name(uint32_t base) { struct module *m = module_at(base); return m ? (m->rel[0] ? m->rel : m->name) : NULL; }
+/* The library whose code contains this address, for diagnostics. */
+const char *module_containing(uint32_t addr, uint32_t *offset)
+{
+    for (int i = 0; i < nmods; i++)
+        if (addr >= mods[i].base && addr < mods[i].base + mods[i].size) { if (offset) *offset = addr - mods[i].base; return mods[i].name; }
+    return NULL;
+}
+
+static uint32_t resolve(const char *dll, const char *name, struct module *for_whom);
+
+/* Address of an exported function, by name or by ordinal ("#12"). */
+static uint32_t export_of(struct module *m, const char *name)
+{
+    if (!m->exports) return 0;
+    uint32_t e = m->base + m->exports, ord_base = R32(e, 16), nfunc = R32(e, 20), nname = R32(e, 24);
+    uint32_t funcs = m->base + R32(e, 28), names = m->base + R32(e, 32), ords = m->base + R32(e, 36), idx = ~0u;
+    if (name[0] == '#') idx = (uint32_t)atoi(name + 1) - ord_base;
+    else for (uint32_t i = 0; i < nname; i++)
+        if (!strcmp(P(m->base + R32(names, 4 * i)), name)) { idx = R16(ords, 2 * i); break; }
+    if (idx >= nfunc) return 0;
+    uint32_t rva = R32(funcs, 4 * idx);
+    if (!rva) return 0;
+    if (rva >= m->exports && rva < m->exports + m->exports_size) {      /* forwarder: "OTHERDLL.Function" */
+        char fwd[128]; snprintf(fwd, sizeof fwd, "%s", (char *)P(m->base + rva));
+        char *dot = strchr(fwd, '.');
+        if (!dot) return 0;
+        *dot = 0;
+        char dll[140]; snprintf(dll, sizeof dll, "%s.dll", fwd);
+        return resolve(dll, dot + 1, m);
+    }
+    return m->base + rva;
+}
+uint32_t module_export(uint32_t base, const char *name) { struct module *m = module_at(base); return m ? export_of(m, name) : 0; }
+
+/* Where an import points: another loaded library, a library found on disk, the loader's own
+ * implementation, or a stub that reports the missing function when called. */
+static uint32_t resolve(const char *dll, const char *name, struct module *for_whom)
+{
+    struct module *m = find_module(dll);
+    uint32_t r;
+    if (!m && !import_dll_known(dll)) {                     /* not a library the loader stands in for: look on disk */
+        uint32_t base = module_load(dll);
+        m = base ? module_at(base) : NULL;
+    }
+    if (m) { if ((r = export_of(m, name))) return r; }
+    else if ((r = import_stub_for(dll, name))) return r;
+    if (for_whom) {
+        if (for_whom->missing < 12 || trace) LOG("  %s needs %s!%s, which is not available", for_whom->name, dll, name);
+        for_whom->missing++;
+    }
+    return export_fn(strdup(dll), strdup(name), -2, NULL, NULL);
+}
+
+static uint32_t next_index;
+/* The main program's own thread-local data takes a slot like a library's does. */
+void module_main_tls(uint32_t t)
+{
+    pthread_once(&mod_once, mod_init);
+    struct module *m = &mods[nmods++];
+    memset(m, 0, sizeof *m); strcpy(m->name, "<main program>"); m->base = 0xfffffff0u;
+    m->tls_start = R32(t, 0); m->tls_end = R32(t, 4); m->tls_zero = R32(t, 16); m->tls_index = next_index++;
+    if (R32(t, 8)) *(uint32_t *)P(R32(t, 8)) = m->tls_index;
+    m->has_tls = 1;
+}
+
+/* Static thread-local storage: give the calling thread its copy of every library's template. */
+void module_tls_attach(void)
+{
+    uint32_t *t = teb();
+    if (!t) return;
+    for (int i = 0; i < nmods; i++) {
+        struct module *m = &mods[i];
+        if (!m->has_tls) continue;
+        uint32_t *slots = t[11] ? P(t[11]) : NULL;         /* TEB+0x2c: ThreadLocalStoragePointer */
+        if (!slots) { slots = lalloc(64 * 4, 1); t[11] = G(slots); }
+        if (slots[m->tls_index]) continue;
+        uint32_t len = m->tls_end - m->tls_start;
+        uint8_t *block = lalloc(len + m->tls_zero + 16, 1);
+        memcpy(block, P(m->tls_start), len);
+        slots[m->tls_index] = G(block);
+    }
+}
+
+static int read_file(const char *path, uint8_t **data, size_t *size)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || st.st_size < 0x200) { if (fd >= 0) close(fd); return 0; }
+    *data = malloc(st.st_size); *size = st.st_size;
+    size_t got = 0; ssize_t n;
+    while (got < *size && (n = read(fd, *data + got, *size - got)) > 0) got += n;
+    close(fd);
+    return got == *size;
+}
+
+/* Map one library from a host file. Returns its base address, or 0. */
+uint32_t module_load_file(const char *path, const char *name)
+{
+    pthread_once(&mod_once, mod_init);
+    uint8_t *f; size_t fsize;
+    if (!read_file(path, &f, &fsize)) return 0;
+#define F16(o) (*(uint16_t *)(f + (o)))
+#define F32(o) (*(uint32_t *)(f + (o)))
+    uint32_t pe = F16(0) == 0x5a4d ? F32(0x3c) : 0, opt = pe + 24;
+    if (!pe || pe + 0x100 > fsize || F32(pe) != 0x4550 || F16(pe + 4) != 0x14c || F16(opt) != 0x10b) {
+        LOG("%s is not a 32-bit Windows library; skipped", name);
+        free(f); return 0;
+    }
+    pthread_mutex_lock(&mod_lock);
+    if (nmods == 64) { pthread_mutex_unlock(&mod_lock); free(f); LOG("too many libraries loaded"); return 0; }
+    uint32_t want = F32(opt + 28), size = F32(opt + 56), hdr = F32(opt + 60);
+    uint8_t *mem = low_map(size, want);
+    if (!mem) mem = low_map(size, 0);
+    if (!mem) { pthread_mutex_unlock(&mod_lock); free(f); LOG("no room below 4 GiB for %s", name); return 0; }
+    uint32_t base = G(mem);
+    memcpy(mem, f, hdr < fsize ? hdr : fsize);
+    int nsec = F16(pe + 6); uint32_t sec = opt + F16(pe + 20);
+    for (int i = 0; i < nsec; i++, sec += 40) {
+        uint32_t vsz = F32(sec + 8), va = F32(sec + 12), rsz = F32(sec + 16), raw = F32(sec + 20);
+        if (vsz && rsz > vsz) rsz = vsz;
+        if (raw + rsz > fsize || va + rsz > size) { LOG("%s: damaged section table", name); pthread_mutex_unlock(&mod_lock); free(f); return 0; }
+        memcpy(mem + va, f + raw, rsz);
+    }
+    uint32_t dir = opt + 96;
+#define DIR_RVA(n) F32(dir + 8 * (n))
+#define DIR_SIZE(n) F32(dir + 8 * (n) + 4)
+    if (base != want) {                                     /* relocate */
+        uint32_t delta = base - want, rva = DIR_RVA(5), end = rva + DIR_SIZE(5);
+        if (!rva) { LOG("%s cannot be moved from %#x, where something else already is", name, want); pthread_mutex_unlock(&mod_lock); free(f); return 0; }
+        while (rva + 8 <= end) {
+            uint32_t page = R32(base, rva), blk = R32(base, rva + 4);
+            if (blk < 8) break;
+            for (uint32_t i = 8; i + 2 <= blk; i += 2) {
+                uint16_t e = R16(base, rva + i);
+                if ((e >> 12) == 3) R32(base, page + (e & 0xfff)) += delta;      /* HIGHLOW; type 0 is padding */
+            }
+            rva += blk;
+        }
+    }
+    struct module *m = &mods[nmods++];
+    memset(m, 0, sizeof *m);
+    snprintf(m->name, sizeof m->name, "%s", name); snprintf(m->path, sizeof m->path, "%s", path);
+    {   /* A plugin that asks for its own path (to find its settings beside itself) must hear about its subfolder. */
+        char md[PATH_MAX]; loader_mods_dir(md, sizeof md);
+        size_t ml = strlen(md), gl = strlen(game_dir);
+        const char *r = !strncmp(path, md, ml) && path[ml] == '/' ? path + ml + 1 : !strncmp(path, game_dir, gl) && path[gl] == '/' ? path + gl + 1 : name;
+        snprintf(m->rel, sizeof m->rel, "%s", r);
+        for (char *c = m->rel; *c; c++) if (*c == '/') *c = '\\';
+    }
+    m->base = base; m->size = size; m->entry = F32(opt + 16);
+    m->exports = DIR_RVA(0); m->exports_size = DIR_SIZE(0);
+    uint32_t imports = DIR_RVA(1), tls = DIR_RVA(9), delay = DIR_RVA(13), tls_callbacks = 0;
+    free(f);
+
+    for (uint32_t d = base + imports; imports && R32(d, 12); d += 20) {
+        const char *dll = P(base + R32(d, 12));
+        uint32_t ilt = base + (R32(d, 0) ? R32(d, 0) : R32(d, 16)), iat = base + R32(d, 16);
+        for (int i = 0; R32(ilt, 4 * i); i++) {
+            uint32_t v = R32(ilt, 4 * i); char ord[16]; const char *fn;
+            if (v & 0x80000000u) { snprintf(ord, sizeof ord, "#%u", v & 0xffff); fn = ord; } else fn = P(base + v + 2);
+            R32(iat, 4 * i) = resolve(dll, fn, m);
+        }
+    }
+    /* delay-loaded imports are bound now as well, so the library's own helper is never needed */
+    for (uint32_t d = base + delay; delay && R32(d, 4); d += 32) {
+        uint32_t fix = (R32(d, 0) & 1) ? base : 0;          /* old format holds addresses, new format offsets */
+        const char *dll = P(fix + R32(d, 4));
+        uint32_t iat = fix + R32(d, 12), ilt = fix + R32(d, 16);
+        for (int i = 0; R32(ilt, 4 * i); i++) {
+            uint32_t v = R32(ilt, 4 * i); char ord[16]; const char *fn;
+            if (v & 0x80000000u) { snprintf(ord, sizeof ord, "#%u", v & 0xffff); fn = ord; } else fn = P(fix + v + 2);
+            R32(iat, 4 * i) = resolve(dll, fn, m);
+        }
+    }
+    if (tls) {
+        uint32_t t = base + tls;
+        m->tls_start = R32(t, 0); m->tls_end = R32(t, 4); m->tls_zero = R32(t, 16); m->tls_index = next_index++;
+        if (R32(t, 8)) *(uint32_t *)P(R32(t, 8)) = m->tls_index;
+        m->has_tls = m->tls_index < 64;
+        module_tls_attach();
+        tls_callbacks = R32(t, 12);
+    }
+    LOG("loaded %s at %#x-%#x%s", name, base, base + size, base != want ? " (relocated)" : "");
+    if (m->missing) LOG("  %s: %d imported functions are not available; it stops if it calls one", name, m->missing);
+    uint32_t entry = m->entry;
+    pthread_mutex_unlock(&mod_lock);
+    for (uint32_t c = tls_callbacks; c && R32(c, 0); c += 4) guest_call(R32(c, 0), 3, base, 1, 0);   /* thread-local callbacks come first */
+    if (entry && !guest_call(base + entry, 3, base, 1, 0)) LOG("%s: its start routine reported failure", name);
+    return base;
+}
+
+/* Find a library by name: in the mods folder first, then in the game folder. */
+uint32_t module_load(const char *name)
+{
+    pthread_once(&mod_once, mod_init);
+    pthread_mutex_lock(&mod_lock);
+    struct module *m = find_module(name);
+    uint32_t base = m ? m->base : 0;
+    if (!base) {
+        char path[PATH_MAX * 2];
+        const char *file = name;
+        for (const char *p = name; *p; p++) if (*p == '\\' || *p == '/') file = p + 1;
+        if (loader_find_file(name, path, sizeof path)) base = module_load_file(path, file);
+    }
+    pthread_mutex_unlock(&mod_lock);
+    return base;
+}
+
+/* Load every .asi plugin from the mods folder, as an ASI loader would at start-up. */
+static int by_name(const struct dirent **a, const struct dirent **b) { return strcasecmp((*a)->d_name, (*b)->d_name); }
+static int load_plugins_in(const char *dir)
+{
+    struct dirent **list; int n = scandir(dir, &list, NULL, by_name), count = 0;
+    for (int i = 0; i < n; i++) {
+        const char *dot = strrchr(list[i]->d_name, '.');
+        if (dot && !strcasecmp(dot, ".asi") && !module_find(list[i]->d_name)) {
+            char path[PATH_MAX * 2]; snprintf(path, sizeof path, "%s/%s", dir, list[i]->d_name);
+            LOG("plugin %s", list[i]->d_name);
+            if (module_load_file(path, list[i]->d_name)) count++;
+        }
+        free(list[i]);
+    }
+    if (n >= 0) free(list);
+    return count;
+}
+/* Plugins sit at the top of the mods folder or in its "scripts" folder, as with the usual ASI loaders. */
+void module_load_plugins(void)
+{
+    char dir[PATH_MAX], sub[PATH_MAX + 16]; loader_mods_dir(dir, sizeof dir);
+    snprintf(sub, sizeof sub, "%s/scripts", dir);
+    int count = load_plugins_in(dir) + load_plugins_in(sub);
+    if (count) LOG("%d plugin%s loaded from %s", count, count == 1 ? "" : "s", dir);
+}
+
+/* ---- --check-mods: what does each plugin ask for that the loader cannot give? -------------
+ * Only the import tables are read; nothing is loaded or run. */
+static char checked[64][64]; static int nchecked;
+static int check_file(const char *path, const char *name, int depth)
+{
+    for (int i = 0; i < nchecked; i++) if (!strcasecmp(checked[i], name)) return 0;
+    if (nchecked < 64) snprintf(checked[nchecked++], 64, "%s", name);
+    uint8_t *f; size_t fsize;
+    if (!read_file(path, &f, &fsize)) { printf("%*s%s: cannot be read\n", depth * 2, "", name); return 1; }
+    uint32_t pe = fsize > 0x40 && F16(0) == 0x5a4d ? F32(0x3c) : 0, opt = pe + 24;
+    if (!pe || pe + 0x100 > fsize || F32(pe) != 0x4550) { printf("%*s%s: not a Windows library\n", depth * 2, "", name); free(f); return 1; }
+    if (F16(pe + 4) != 0x14c || F16(opt) != 0x10b) { printf("%*s%s: built for 64-bit Windows; the game needs 32-bit plugins\n", depth * 2, "", name); free(f); return 1; }
+    uint32_t size = F32(opt + 56), hdr = F32(opt + 60);
+    int nsec = F16(pe + 6); uint32_t sec = opt + F16(pe + 20);
+    uint8_t *img = calloc(1, (size_t)size + 8);
+    memcpy(img, f, hdr < fsize ? (hdr < size ? hdr : size) : fsize < size ? fsize : size);
+    for (int i = 0; i < nsec && sec + 40 <= fsize; i++, sec += 40) {
+        uint32_t vsz = F32(sec + 8), va = F32(sec + 12), rsz = F32(sec + 16), raw = F32(sec + 20);
+        if (vsz && rsz > vsz) rsz = vsz;
+        if ((uint64_t)raw + rsz <= fsize && (uint64_t)va + rsz <= size) memcpy(img + va, f + raw, rsz);
+    }
+    uint32_t imp = F32(opt + 96 + 8), problems = 0, total = 0, placeholders = 0;
+    free(f);
+#define I32(o) ((uint64_t)(o) + 4 <= size ? *(uint32_t *)(img + (o)) : 0)
+#define ISTR(o) ((o) < size && memchr(img + (o), 0, size - (o)) ? (const char *)(img + (o)) : "?")
+    char lines[4096]; int used = 0; lines[0] = 0;
+    for (; imp && I32(imp + 12); imp += 20) {
+        const char *dll = ISTR(I32(imp + 12));
+        uint32_t thunk = I32(imp) ? I32(imp) : I32(imp + 16);
+        int known = import_dll_known(dll); char disk[PATH_MAX];
+        if (!known && loader_find_file(dll, disk, sizeof disk)) {       /* a library the mod brings along: look inside it too */
+            for (; I32(thunk); thunk += 4) total++;
+            problems += check_file(disk, dll, depth + 1);
+            continue;
+        }
+        int missing_here = 0;
+        for (; I32(thunk); thunk += 4) {
+            uint32_t t = I32(thunk); char ord[24]; const char *fn;
+            total++;
+            if (t & 0x80000000u) { snprintf(ord, sizeof ord, "#%u", t & 0xffff); fn = ord; } else fn = ISTR(t + 2);
+            int have = known ? import_available(dll, fn) : -1;
+            if (have == 1) continue;
+            if (have == 0) placeholders++;
+            problems++;
+            if (!known) { missing_here++; continue; }
+            if (used < (int)sizeof lines - 200) used += snprintf(lines + used, sizeof lines - used, "%*s    %s  %s%s\n", depth * 2, "", dll, fn, have == 0 ? "  (known, not written yet)" : "");
+        }
+        if (missing_here && used < (int)sizeof lines - 200)
+            used += snprintf(lines + used, sizeof lines - used, "%*s    %s  the whole library is missing (%d function%s)\n", depth * 2, "", dll, missing_here, missing_here == 1 ? "" : "s");
+    }
+    if (!problems) printf("%*s%-32s ok, all %u functions it imports are there\n", depth * 2, "", name, total);
+    else printf("%*s%-32s %u of %u imported functions are missing:\n%s", depth * 2, "", name, problems, total, lines);
+    free(img);
+    return problems ? 1 : 0;
+}
+static int check_plugins_in(const char *dir, const char *ext, int *seen)
+{
+    struct dirent **list; int n = scandir(dir, &list, NULL, by_name), bad = 0;
+    for (int i = 0; i < n; i++) {
+        const char *dot = strrchr(list[i]->d_name, '.');
+        if (dot && !strcasecmp(dot, ext)) {
+            char path[PATH_MAX * 2]; snprintf(path, sizeof path, "%s/%s", dir, list[i]->d_name);
+            (*seen)++; bad += check_file(path, list[i]->d_name, 0);
+        }
+        free(list[i]);
+    }
+    if (n >= 0) free(list);
+    return bad;
+}
+int module_check_plugins(void)
+{
+    char dir[PATH_MAX], sub[PATH_MAX + 16]; loader_mods_dir(dir, sizeof dir);
+    int seen = 0, bad;
+    printf("Plugins in %s\n\n", dir);
+    bad = check_plugins_in(dir, ".asi", &seen);
+    snprintf(sub, sizeof sub, "%s/scripts", dir); bad += check_plugins_in(sub, ".asi", &seen);
+    snprintf(sub, sizeof sub, "%s/cleo", dir); bad += check_plugins_in(sub, ".cleo", &seen);
+    if (!seen) printf("No plugins found. Put .asi files there or in its \"scripts\" folder.\n");
+    else if (!bad) printf("\nAll %d plugins have what they import.\n", seen);
+    else printf("\n%d of %d plugins import functions the loader lacks. Such a plugin still loads, and often\n"
+                "works: the game only stops if it actually calls one of them. Functions a plugin looks up\n"
+                "by name while running are not in this list.\n", bad, seen);
+    return bad;
+}
+
+/* ---- resources -------------------------------------------------------------
+ * The resource tree has three levels: type, name, language. A found resource
+ * is identified by the address of its data entry { rva, size, codepage, 0 }. */
+static uint32_t res_root(uint32_t base)
+{
+    const uint8_t *img = P(base); uint32_t pe = *(const uint32_t *)(img + 0x3c);
+    uint32_t rva = *(const uint32_t *)(img + pe + 0x78 + 2 * 8);
+    return rva ? base + rva : 0;
+}
+static int res_name_is(uint32_t root, uint32_t entry_name, uint32_t want)
+{
+    if (want < 0x10000) return !(entry_name & 0x80000000u) && entry_name == want;
+    const uint16_t *w = P(want);
+    if (w[0] == '#') { uint32_t id = 0; for (w++; *w >= '0' && *w <= '9'; w++) id = id * 10 + (*w - '0'); return entry_name == id; }
+    if (!(entry_name & 0x80000000u)) return 0;
+    const uint16_t *s = P(root + (entry_name & 0x7fffffffu)); uint32_t n = s[0];
+    for (uint32_t i = 0; i < n; i++) { uint32_t x = s[1 + i], y = w[i]; if (x < 0x80) x = (uint32_t)toupper((int)x); if (y < 0x80) y = (uint32_t)toupper((int)y); if (!y || x != y) return 0; }
+    return w[n] == 0;
+}
+static uint32_t res_step(uint32_t root, uint32_t dir, uint32_t want, int any)
+{
+    const uint8_t *d = P(dir); uint32_t count = *(const uint16_t *)(d + 12) + *(const uint16_t *)(d + 14);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t *e = (const uint32_t *)(d + 16 + 8 * i);
+        if (any || res_name_is(root, e[0], want)) return e[1];
+    }
+    return 0;
+}
+uint64_t k_FindResourceW(uint32_t *a)          /* (module, name, type) */
+{
+    uint32_t base = a[0] ? a[0] : image_base, root = res_root(base), e;
+    if (!root || (a[0] && a[0] != image_base && !module_is_loaded(a[0]))) { set_err(1812); return 0; }
+    if (!((e = res_step(root, root, a[2], 0)) & 0x80000000u)) { set_err(1813); return 0; }
+    if (!((e = res_step(root, root + (e & 0x7fffffffu), a[1], 0)) & 0x80000000u)) { set_err(1814); return 0; }
+    e = res_step(root, root + (e & 0x7fffffffu), 0, 1);
+    if (!e || (e & 0x80000000u)) { set_err(1815); return 0; }
+    return root + e;
+}
+uint64_t k_LoadResource(uint32_t *a) { if (!a[1]) return 0; return (a[0] ? a[0] : image_base) + *(uint32_t *)P(a[1]); }
+uint64_t k_SizeofResource(uint32_t *a) { return a[1] ? ((uint32_t *)P(a[1]))[1] : 0; }
+uint64_t k_LockResource(uint32_t *a) { return a[0]; }
