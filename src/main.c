@@ -197,6 +197,7 @@ void loader_frame_tick(void)
  * nowhere to go and the game crashes. Each number is only changed if the expected instruction is
  * there, so another version of the game, or a limit adjuster that got there first, is left alone.
  * SA_STOCK_LIMITS=1 keeps the game's own sizes. */
+static int reference_records = 3000;
 static void raise_game_limits(void)
 {
     static const struct { uint32_t at, was, now; const char *what; } limits[] = {
@@ -214,6 +215,21 @@ static void raise_game_limits(void)
         if (q[0] != 0x68 || v != limits[i].was) continue;           /* push <count> */
         memcpy(q + 1, &limits[i].now, 4);
         LOG("room for %s raised from %u to %u", limits[i].what, limits[i].was, limits[i].now);
+    }
+    /* Entity reference records: 3000 in a fixed table, used only as a linked list. The routine at 0x5719b0 strings
+     * them together: "mov eax, table / mov [free], eax / mov edx, 3000 / ... / mov [last record], 0". When the
+     * list runs dry a pointer to an entity goes unrecorded and dangles once the entity is deleted, which crashes
+     * later in whatever still uses it. Point the routine at a larger table of our own. */
+    {
+        enum { RECORDS = 24000 };
+        uint8_t *q = P(0x5719b0); uint32_t table, count, last;
+        memcpy(&table, q + 1, 4); memcpy(&count, q + 11, 4); memcpy(&last, q + 35, 4);
+        if (q[0] == 0xb8 && table == 0xB9B9A8 && q[10] == 0xba && count == 3000 && q[33] == 0xc7 && q[34] == 0x05 && last == 0xBA1760) {
+            uint32_t mine = G(lalloc(RECORDS * 8, 1)), n = RECORDS, end = mine + 8 * (RECORDS - 1);
+            memcpy(q + 1, &mine, 4); memcpy(q + 11, &n, 4); memcpy(q + 35, &end, 4);
+            reference_records = RECORDS;
+            LOG("room for entity reference records raised from 3000 to %d", RECORDS);
+        }
     }
 }
 
@@ -468,7 +484,7 @@ static int free_references(void)
 {
     if (image_base != 0x400000) return -1;
     int n = 0;
-    for (uint32_t r = *(uint32_t *)P(0xBA1768); r >= 0x10000 && n < 3001; r = *(uint32_t *)P(r)) n++;
+    for (uint32_t r = *(uint32_t *)P(0xBA1768); r >= 0x10000 && n <= reference_records; r = *(uint32_t *)P(r)) n++;
     return n;
 }
 static void pools_report(void)
@@ -491,7 +507,7 @@ static void pools_report(void)
         for (uint32_t k = 0; k < size; k++) used += flags[k] >= 0;
         n += snprintf(line + n, sizeof line - n, "%s%s %u/%u", n ? ", " : "", pools[i].name, used, size);
     }
-    if (n) fprintf(stderr, "[sa] pools: %s; entity reference records free %d of 3000\n", line, free_references());
+    if (n) fprintf(stderr, "[sa] pools: %s; entity reference records free %d of %d\n", line, free_references(), reference_records);
     /* streaming: memory in use and allowed (the documented counters of 1.0 US), in MiB */
     /* loaded models: the streaming table has 20 bytes per model with its load state at +0x10 (1 = in memory);
      * models 400 to 611 are vehicles, 7 to 288 ordinary pedestrians */
