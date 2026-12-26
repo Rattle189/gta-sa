@@ -21,12 +21,14 @@
 #define DSBCAPS_MUTE3DATMAX 0x20000
 
 struct sample { int refs; uint32_t size; uint8_t data[]; };          /* shared by duplicated buffers */
+#define EQ_BANDS 4
 struct buffer {
     struct sample *smp; uint32_t flags, frequency, rate; int playing, looping; double pos;   /* pos in frames */
     int32_t volume, pan; uint16_t channels, bits; uint8_t format[18];
     int is3d; float p[3], mind, maxd; uint32_t mode;
     float send;                                             /* EAX: how much of this sound feeds the reverb */
-    int eq_on; uint32_t eq_rate; float eq_center, eq_bw, eq_gain, eq_c[5], eq_z[2][2];   /* parametric equaliser */
+    int eq_on; uint32_t eq_rate;                                                          /* parametric equalisers: any band on, coefficients current */
+    struct eq_band { float center, bw, gain, c[5], z[2][2]; } eq[EQ_BANDS];
     struct buffer *next, *prev;
 };
 static struct { float p[3], front[3], top[3], rolloff; } listener = { {0,0,0}, {0,0,1}, {0,1,0}, 1.0f };
@@ -126,22 +128,30 @@ static void reverb_process(const float *in, float *out, int frames)
     }
 }
 
-/* Parametric equaliser (IDirectSoundFXParamEq): one peaking filter per buffer, applied after resampling. */
+/* Parametric equalisers (IDirectSoundFXParamEq): peaking filters applied in the mixer. A buffer can carry several
+ * (SetFX takes a list; the game's radio puts two on its stream and sets them to the same 80 Hz cut for a motorbike,
+ * so the two add up), one band per effect index. */
 static void eq_update(struct buffer *b, uint32_t rate)
 {
-    float w = 6.2831853f * b->eq_center / rate, A = powf(10.0f, b->eq_gain / 40.0f);
     b->eq_rate = rate;
-    if (w >= 3.0f) { b->eq_c[0] = 1; b->eq_c[1] = b->eq_c[2] = b->eq_c[3] = b->eq_c[4] = 0; return; }
-    float alpha = sinf(w) * sinhf(0.34657359f * (b->eq_bw / 12.0f) * w / sinf(w)), a0 = 1 + alpha / A;
-    b->eq_c[0] = (1 + alpha * A) / a0; b->eq_c[1] = -2 * cosf(w) / a0; b->eq_c[2] = (1 - alpha * A) / a0;
-    b->eq_c[3] = b->eq_c[1]; b->eq_c[4] = (1 - alpha / A) / a0;
+    for (int n = 0; n < EQ_BANDS; n++) {
+        struct eq_band *e = &b->eq[n];
+        float w = 6.2831853f * e->center / rate, A = powf(10.0f, e->gain / 40.0f);
+        if (e->gain == 0 || w <= 0 || w >= 3.0f) { e->c[0] = 1; e->c[1] = e->c[2] = e->c[3] = e->c[4] = 0; continue; }
+        float alpha = sinf(w) * sinhf(0.34657359f * (e->bw / 12.0f) * w / sinf(w)), a0 = 1 + alpha / A;
+        e->c[0] = (1 + alpha * A) / a0; e->c[1] = -2 * cosf(w) / a0; e->c[2] = (1 - alpha * A) / a0;
+        e->c[3] = e->c[1]; e->c[4] = (1 - alpha / A) / a0;
+    }
 }
 static inline float eq_run(struct buffer *b, int ch, float x)
 {
-    float *z = b->eq_z[ch], y = b->eq_c[0] * x + z[0];
-    z[0] = b->eq_c[1] * x - b->eq_c[3] * y + z[1];
-    z[1] = b->eq_c[2] * x - b->eq_c[4] * y;
-    return y;
+    for (int n = 0; n < EQ_BANDS; n++) {
+        struct eq_band *e = &b->eq[n]; float *z = e->z[ch], y = e->c[0] * x + z[0];
+        z[0] = e->c[1] * x - e->c[3] * y + z[1];
+        z[1] = e->c[2] * x - e->c[4] * y;
+        x = y;
+    }
+    return x;
 }
 
 /* ---- mixer -------------------------------------------------------------- */
@@ -428,19 +438,24 @@ SFN(b_Stop) { BUF(a)->playing = 0; return 0; }
  * buffers. Other effect types get the same object and are accepted without doing anything. */
 SFN(fx_SetAllParameters)
 {
-    struct buffer *b = COM_DATA(*(uint32_t *)COM_DATA(a[0])); float p[3]; memcpy(p, P(a[1]), 12);
-    if (!*(uint32_t *)((uint32_t *)COM_DATA(a[0]) + 1)) return 0;                /* not an equaliser */
+    uint32_t *d = COM_DATA(a[0]); struct buffer *b = COM_DATA(d[0]); float p[3]; memcpy(p, P(a[1]), 12);
+    if (!d[1] || d[2] >= EQ_BANDS) return 0;                                     /* not an equaliser */
     pthread_mutex_lock(&mix_lock);
-    b->eq_center = p[0] < 80 ? 80 : p[0] > 16000 ? 16000 : p[0]; b->eq_bw = p[1] < 1 ? 1 : p[1] > 36 ? 36 : p[1];
-    b->eq_gain = p[2] < -15 ? -15 : p[2] > 15 ? 15 : p[2];
-    b->eq_on = b->eq_gain != 0; b->eq_rate = 0;
-    static int told; if (b->eq_on && told++ < 4) LOG("DirectSound: equaliser at %.0f Hz, %.0f semitones wide, %+.1f dB", b->eq_center, b->eq_bw, b->eq_gain);
+    struct eq_band *e = &b->eq[d[2]];
+    e->center = p[0] < 80 ? 80 : p[0] > 16000 ? 16000 : p[0]; e->bw = p[1] < 1 ? 1 : p[1] > 36 ? 36 : p[1];
+    e->gain = p[2] < -15 ? -15 : p[2] > 15 ? 15 : p[2];
+    b->eq_on = 0; for (int n = 0; n < EQ_BANDS; n++) b->eq_on |= b->eq[n].gain != 0;
+    b->eq_rate = 0;
+    static int told, all = -1; if (all < 0) all = getenv("SA_EQLOG") != NULL;
+    if (all || (e->gain != 0 && told++ < 4))
+        LOG("DirectSound: equaliser band %u at %.0f Hz, %.0f semitones wide, %+.1f dB", d[2], e->center, e->bw, e->gain);
     pthread_mutex_unlock(&mix_lock);
     return 0;
 }
 SFN(fx_GetAllParameters)
 {
-    struct buffer *b = COM_DATA(*(uint32_t *)COM_DATA(a[0])); float p[3] = { b->eq_center, b->eq_bw, b->eq_gain };
+    uint32_t *d = COM_DATA(a[0]); struct buffer *b = COM_DATA(d[0]); float p[3] = { 8000, 12, 0 };
+    if (d[1] && d[2] < EQ_BANDS) { p[0] = b->eq[d[2]].center; p[1] = b->eq[d[2]].bw; p[2] = b->eq[d[2]].gain; }
     memcpy(P(a[1]), p, 12);
     return 0;
 }
@@ -450,15 +465,18 @@ static const struct com_method fx_methods[] = {
 };
 SFN(b_GetObjectInPath)
 {
-    uint32_t obj = com_new("IDirectSoundFX", fx_methods, sizeof fx_methods / sizeof *fx_methods, 9, 8), *d = COM_DATA(obj);
+    uint32_t obj = com_new("IDirectSoundFX", fx_methods, sizeof fx_methods / sizeof *fx_methods, 9, 12), *d = COM_DATA(obj);
     d[0] = a[0]; d[1] = *(uint32_t *)P(a[3]) == 0xc03ca9fe;   /* the buffer, and whether the equaliser interface was asked for */
+    d[2] = a[2];                                               /* which of the buffer's effects */
     *(uint32_t *)P(a[4]) = obj;
     return 0;
 }
 SFN(b_SetFX)
 {
     struct buffer *b = BUF(a);
-    if (!a[1]) { pthread_mutex_lock(&mix_lock); b->eq_on = 0; pthread_mutex_unlock(&mix_lock); }   /* effects removed */
+    pthread_mutex_lock(&mix_lock);                               /* a new list of effects starts flat; an empty one removes them */
+    b->eq_on = 0; memset(b->eq, 0, sizeof b->eq);
+    pthread_mutex_unlock(&mix_lock);
     for (uint32_t i = 0; i < a[1] && a[3]; i++) ((uint32_t *)P(a[3]))[i] = 0;                       /* DSFXR_PRESENT */
     return 0;
 }
