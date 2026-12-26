@@ -365,6 +365,27 @@ SFN(k_AcquireSRW) { uint32_t *l = P(a[0]); while (!__sync_bool_compare_and_swap(
 SFN(k_ReleaseSRW) { __sync_lock_release((uint32_t *)P(a[0])); return 0; }
 /* Condition variable, the simplest valid kind: every wait is a short sleep and may wake early. */
 SFN(k_SleepCondSRW) { uint32_t *l = P(a[1]); __sync_lock_release(l); usleep(500); while (!__sync_bool_compare_and_swap(l, 0, 1)) sched_yield(); return 1; }
+/* Condition variables with a critical section (Microsoft's documentation of SleepConditionVariableCS and
+ * WakeConditionVariable). The variable's word counts wake-ups: a sleeper leaves the section, waits for the count to
+ * move, and enters again. Waking more sleepers than asked is allowed, since callers must test their condition again. */
+FN(k_EnterCriticalSection); FN(k_LeaveCriticalSection);
+SFN(k_SleepCondCS)
+{
+    uint32_t *cv = P(a[0]), seen = __atomic_load_n(cv, __ATOMIC_SEQ_CST), cs[1] = { a[1] }, ok = 1;
+    struct timespec t0, t; clock_gettime(CLOCK_MONOTONIC, &t0);
+    k_LeaveCriticalSection(cs);
+    for (unsigned spins = 0; __atomic_load_n(cv, __ATOMIC_SEQ_CST) == seen; spins++) {
+        if (a[2] != INVALID) {
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            if ((t.tv_sec - t0.tv_sec) * 1000ll + (t.tv_nsec - t0.tv_nsec) / 1000000 >= (long long)a[2]) { ok = 0; break; }
+        }
+        if (spins < 200) sched_yield(); else usleep(200);
+    }
+    k_EnterCriticalSection(cs);
+    if (!ok) set_err(1460);
+    return ok;
+}
+SFN(k_WakeCond) { __atomic_add_fetch((uint32_t *)P(a[0]), 1, __ATOMIC_SEQ_CST); return 0; }
 /* One-time initialisation: word is 0 before, 2 once done. */
 SFN(k_InitOnceBegin)
 {
@@ -777,7 +798,7 @@ const struct import_def extra_defs[] = {
     {K,"FindFirstFileW",2,k_FindFirstFileW}, {K,"GetFileAttributesW",1,k_GetFileAttributesW}, {K,"GetFileAttributesExW",3,k_GetFileAttributesExW},
     {K,"CreateFile2",5,k_CreateFile2}, {K,"AreFileApisANSI",0,one}, {K,"GetFileInformationByHandleEx",4,zero},
     {K,"RtlCaptureStackBackTrace",4,zero}, {K,"InitOnceBeginInitialize",4,k_InitOnceBegin}, {K,"InitOnceComplete",3,k_InitOnceComplete},
-    {K,"GetSystemTimePreciseAsFileTime",1,k_GetSystemTimeAsFileTime}, {K,"WakeAllConditionVariable",1,zero},
+    {K,"GetSystemTimePreciseAsFileTime",1,k_GetSystemTimeAsFileTime}, {K,"WakeAllConditionVariable",1,k_WakeCond}, {K,"WakeConditionVariable",1,k_WakeCond}, {K,"SleepConditionVariableCS",3,k_SleepCondCS},
     {K,"SleepConditionVariableSRW",4,k_SleepCondSRW}, {K,"GlobalMemoryStatusEx",1,k_GlobalMemoryStatusEx},
     {U,"FillRect",3,one}, {U,"InvalidateRect",3,one}, {U,"EndPaint",2,one}, {U,"BeginPaint",2,zero}, {U,"IsWindow",1,one},
     {U,"MonitorFromWindow",2,u_MonitorFromWindow}, {U,"GetMonitorInfoW",2,u_GetMonitorInfoW},
