@@ -132,7 +132,7 @@ static void sample(void)
         loader_stats(v, sizeof v);
         total = v[1]; used = v[2]; largest = v[5]; outside = v[7];
         if (full) {
-            BEGIN(3); s(&o, "Memory: sa-loader, "); s(&o, v[11] ? "OpenGL" : "DXVK"); s(&o, ", "); mb(&o, total); s(&o, " MB for the game"); k++;
+            BEGIN(3); s(&o, "Memory: Linux, "); s(&o, v[11] ? "OpenGL" : "DXVK"); s(&o, ", "); mb(&o, total); s(&o, " MB for the game"); k++;
             u32 pc = percent(used, total);
             BEGIN(largest < (64u << 10) ? 2 : largest < (192u << 10) && level_of(pc) < 1 ? 1 : level_of(pc));
             s(&o, "Address space: "); mb(&o, used); s(&o, " MB used ("); n(&o, pc); s(&o, "%), "); mb(&o, v[4]); s(&o, " free, largest block "); mb(&o, largest); k++;
