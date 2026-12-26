@@ -66,6 +66,14 @@ uint32_t module_find(const char *name) { struct module *m = find_module(name); r
 int module_is_loaded(uint32_t base) { return module_at(base) != NULL; }
 const char *module_file_name(uint32_t base) { struct module *m = module_at(base); return m ? (m->rel[0] ? m->rel : m->name) : NULL; }
 /* The library whose code contains this address, for diagnostics. */
+int module_list(uint32_t *out, int max)        /* the bases of the loaded libraries, in the order they were loaded */
+{
+    int n = 0;
+    pthread_mutex_lock(&mod_lock);
+    for (int i = 0; i < nmods; i++) { if (n < max) out[n] = mods[i].base; n++; }
+    pthread_mutex_unlock(&mod_lock);
+    return n;
+}
 const char *module_rel_at(uint32_t addr)       /* the game-relative Windows path of the library whose code holds addr */
 {
     for (int i = 0; i < nmods; i++) if (addr >= mods[i].base && addr - mods[i].base < mods[i].size) return mods[i].rel[0] ? mods[i].rel : mods[i].name;
@@ -112,7 +120,7 @@ static int find_d3dx(const char *dll, char *path, size_t n)
     const char *named = getenv("SA_D3DX_LIB"), *prefix = getenv("WINEPREFIX"), *home = getenv("HOME"); char tries[4][PATH_MAX]; struct stat st;
     *path = 0;
     if (named && !strcmp(named, "none")) return 0;
-    if (named && !stat(named, &st)) { snprintf(path, n, "%s", named); return 1; }
+    if (named && !strncasecmp(dll, "d3dx9_", 6) && !stat(named, &st)) { snprintf(path, n, "%s", named); return 1; }
     if (loader_find_file(dll, path, n)) return 1;
     if (bundle_d3dx && !strcasecmp(dll, "d3dx9_43.dll")) {      /* the copy packed into this program, handed over as a file */
         static int fd = -1;
@@ -153,6 +161,19 @@ static uint32_t resolve(const char *dll, const char *name, struct module *for_wh
         m = NULL;
     }
     else if (m && !strncasecmp(dll, "d3dx9_", 6) && import_available(dll, name) == 1) m = NULL;   /* ours stays in use where it was before */
+    /* The HLSL compiler, d3dcompiler_NN.dll, for mods that compile their shaders when the game starts: Wine's free
+     * build when there is one (it brings Wine's wined3d.dll, of which only the compiler inside is used). Without
+     * it the loader's stand-in answers that compiling failed. */
+    if (!m && (!strncasecmp(dll, "d3dcompiler_", 12) || (!strcasecmp(dll, "wined3d.dll") && for_whom && !strncasecmp(for_whom->name, "d3dcompiler_", 12)))) {
+        static int told; char path[PATH_MAX * 2] = "";
+        if (find_d3dx(dll, path, sizeof path)) {
+            if (!told++) LOG("%s needs %s: using %s", for_whom ? for_whom->name : "a plugin", dll, path);
+            uint32_t base = module_load_file(path, dll);
+            m = base ? module_at(base) : NULL;
+            if (m && (r = export_of(m, name))) return r;
+            m = NULL;
+        }
+    }
     if (!m && !import_dll_known(dll)) {                     /* not a library the loader stands in for: look on disk */
         uint32_t base = module_load(dll);
         m = base ? module_at(base) : NULL;
@@ -160,7 +181,7 @@ static uint32_t resolve(const char *dll, const char *name, struct module *for_wh
     if (m) { if ((r = export_of(m, name))) return r; }
     else if ((r = import_stub_for(dll, name))) return r;
     if (for_whom) {
-        if (for_whom->missing < 12 || trace) LOG("  %s needs %s!%s, which is not available", for_whom->name, dll, name);
+        if ((for_whom->missing < 12 && strcasecmp(for_whom->name, "wined3d.dll")) || trace) LOG("  %s needs %s!%s, which is not available", for_whom->name, dll, name);
         for_whom->missing++;
     }
     return export_fn(strdup(dll), strdup(name), -2, NULL, NULL);
@@ -326,10 +347,11 @@ uint32_t module_load_file(const char *path, const char *name)
         tls_callbacks = R32(t, 12);
     }
     LOG("loaded %s at %#x-%#x%s", name, base, base + size, base != want ? " (relocated)" : "");
-    if (m->missing) LOG("  %s: %d imported functions are not available; it stops if it calls one", name, m->missing);
+    if (m->missing && strcasecmp(name, "wined3d.dll")) LOG("  %s: %d imported functions are not available; it stops if it calls one", name, m->missing);
     uint32_t entry = m->entry;
     pthread_mutex_unlock(&mod_lock);
     for (uint32_t c = tls_callbacks; c && R32(c, 0); c += 4) guest_call(R32(c, 0), 3, base, 1, 0);   /* thread-local callbacks come first */
+    if (!strcasecmp(name, "wined3d.dll")) entry = 0;     /* Wine's renderer is not started: only the shader compiler in it is called */
     if (entry && !guest_call(base + entry, 3, base, 1, 0)) LOG("%s: its start routine reported failure", name);
     return base;
 }
@@ -382,6 +404,38 @@ void module_load_plugins(void)
 
 /* ---- --check-mods: what does each plugin ask for that the loader cannot give? -------------
  * Only the import tables are read; nothing is loaded or run. */
+/* Does the real d3dx9 or compiler library that would be loaded at run time export this function? Read from its file. */
+static int real_lib_has(const char *dll, const char *fn, char *path, size_t pathn)
+{
+    static char cached[64]; static uint8_t *img; static uint32_t size, exp; static char cpath[PATH_MAX * 2];
+    if (strcasecmp(cached, dll)) {
+        uint8_t *f; size_t fsize;
+        free(img); img = NULL; size = exp = 0; snprintf(cached, sizeof cached, "%s", dll);
+        if (!find_d3dx(dll, cpath, sizeof cpath) || !read_file(cpath, &f, &fsize)) { cpath[0] = 0; return 0; }
+        uint32_t pe = fsize > 0x40 && F16(0) == 0x5a4d ? F32(0x3c) : 0, opt = pe + 24;
+        if (pe && pe + 0x100 <= fsize && F32(pe) == 0x4550 && F16(opt) == 0x10b) {
+            size = F32(opt + 56); exp = F32(opt + 96);
+            int nsec = F16(pe + 6); uint32_t sec = opt + F16(pe + 20);
+            img = calloc(1, (size_t)size + 8);
+            for (int i = 0; i < nsec && sec + 40 <= fsize; i++, sec += 40) {
+                uint32_t vsz = F32(sec + 8), va = F32(sec + 12), rsz = F32(sec + 16), raw = F32(sec + 20);
+                if (vsz && rsz > vsz) rsz = vsz;
+                if ((uint64_t)raw + rsz <= fsize && (uint64_t)va + rsz <= size) memcpy(img + va, f + raw, rsz);
+            }
+        }
+        free(f);
+    }
+    if (path) snprintf(path, pathn, "%s", cpath);
+    if (!img || !exp || (uint64_t)exp + 40 > size) return 0;
+#define X32(o) ((uint64_t)(o) + 4 <= size ? *(uint32_t *)(img + (o)) : 0)
+    uint32_t n = X32(exp + 24), names = X32(exp + 32);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t o = X32(names + 4 * i);
+        if (o < size && memchr(img + o, 0, size - o) && !strcmp((const char *)img + o, fn)) return 1;
+    }
+#undef X32
+    return 0;
+}
 static char checked[512][64]; static int nchecked;
 static int check_file(const char *path, const char *name, int depth)
 {
@@ -405,7 +459,7 @@ static int check_file(const char *path, const char *name, int depth)
     free(f);
 #define I32(o) ((uint64_t)(o) + 4 <= size ? *(uint32_t *)(img + (o)) : 0)
 #define ISTR(o) ((o) < size && memchr(img + (o), 0, size - (o)) ? (const char *)(img + (o)) : "?")
-    char lines[16384]; int used = 0; lines[0] = 0;
+    char lines[16384]; int used = 0; lines[0] = 0; char from_real[PATH_MAX * 2 + 128] = "";
     for (; imp && I32(imp + 12); imp += 20) {
         const char *dll = ISTR(I32(imp + 12));
         uint32_t thunk = I32(imp) ? I32(imp) : I32(imp + 16);
@@ -422,6 +476,13 @@ static int check_file(const char *path, const char *name, int depth)
             if (t & 0x80000000u) { snprintf(ord, sizeof ord, "#%u", t & 0xffff); fn = ord; } else fn = ISTR(t + 2);
             int have = known ? import_available(dll, fn) : -1;
             if (have == 1) continue;
+            if (!strncasecmp(dll, "d3dx9_", 6) || !strncasecmp(dll, "d3dcompiler_", 12)) {     /* taken from a real library at run time */
+                char real[PATH_MAX * 2];
+                if (real_lib_has(dll, fn, real, sizeof real)) {
+                    if (!from_real[0]) snprintf(from_real, sizeof from_real, "%*s    (%s functions come from %s)\n", depth * 2, "", dll, !strncmp(real, "/proc/self/fd/", 14) ? "the copy packed into this program" : real);
+                    continue;
+                }
+            }
             if (have == 0) placeholders++;
             problems++;
             if (!known) { missing_here++; continue; }
@@ -430,7 +491,7 @@ static int check_file(const char *path, const char *name, int depth)
         if (missing_here && used < (int)sizeof lines - 200)
             used += snprintf(lines + used, sizeof lines - used, "%*s    %s  the whole library is missing (%d function%s)\n", depth * 2, "", dll, missing_here, missing_here == 1 ? "" : "s");
     }
-    if (!problems) printf("%*s%-32s ok, all %u functions it imports are there\n", depth * 2, "", name, total);
+    if (!problems) printf("%*s%-32s ok, all %u functions it imports are there\n%s", depth * 2, "", name, total, from_real);
     else printf("%*s%-32s %u of %u imported functions are missing:\n%s", depth * 2, "", name, problems, total, lines);
     free(img);
     return problems ? 1 : 0;

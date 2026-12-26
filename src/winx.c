@@ -62,6 +62,17 @@ SFN(k_GetModuleHandleExW)
     *(uint32_t *)P(a[2]) = h;
     return h != 0;
 }
+/* EnumProcessModules(process, list, bytes, needed): the game itself first, then every plugin and library loaded
+ * from a file. Plugins look through this list for each other (SilentPatch leaves licence plates to ImVehFt). */
+SFN(k_EnumProcessModules)
+{
+    static uint32_t all[1024]; uint32_t *out = P(a[1]); int n = module_list(all, 1024), room = a[2] / 4;
+    if (n > 1024) n = 1024;
+    if (a[1] && room > 0) out[0] = image_base;
+    for (int i = 0; i < n && a[1] && i + 1 < room; i++) out[i + 1] = all[i];
+    if (a[3]) *(uint32_t *)P(a[3]) = (uint32_t)(n + 1) * 4;
+    return 1;
+}
 SFN(k_GetModuleFileNameW)
 {
     char *buf = lalloc(520, 0); uint32_t args[3] = { a[0], G(buf), 520 };
@@ -998,7 +1009,7 @@ const struct import_def extra_defs[] = {
     {K,"WritePrivateProfileStringW",4,k_WritePrivateProfileStringW}, {K,"GetProcessId",1,k_GetProcessId},
     {K,"GetSystemDirectoryW",2,k_GetSystemDirectoryW}, {K,"GetTickCount64",0,k_GetTickCount64}, {K,"GetUserDefaultUILanguage",0,k_Language},
     {K,"GlobalAlloc",2,k_GlobalAlloc}, {K,"GlobalFree",1,k_GlobalFree}, {K,"GlobalLock",1,k_identity1}, {K,"GlobalUnlock",1,one},
-    {K,"K32GetModuleInformation",4,k_GetModuleInformation}, {K,"K32EnumProcessModules",4,k_declined},
+    {K,"K32GetModuleInformation",4,k_GetModuleInformation}, {K,"K32EnumProcessModules",4,k_EnumProcessModules}, {K,"EnumProcessModules",4,k_EnumProcessModules},
     {K,"AcquireSRWLockShared",1,k_AcquireSRWShared}, {K,"ReleaseSRWLockShared",1,k_ReleaseSRW}, {K,"SetEvent",1,k_SetEvent},
     {K,"DisableThreadLibraryCalls",1,one}, {K,"SetThreadStackGuarantee",1,one}, {K,"FormatMessageW",7,zero},
     /* other processes, thread inspection and job objects: declined */

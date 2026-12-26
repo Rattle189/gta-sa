@@ -178,6 +178,31 @@ SFN(c_recalloc)                                /* (block, count, size): realloc 
 }
 SFN(c_isprint) { return a[0] >= 0x20 && a[0] < 0x7f; }
 SFN(c_strcspn) { return strcspn(P(a[0]), P(a[1])); }
+/* More of the C runtime, as Wine's shader compiler (vkd3d, inside its wined3d.dll) uses it. */
+SFN(c_fmaxf) { return_double(fmaxf(flt(a), flt(a + 1))); return 0; }
+SFN(c_fminf) { return_double(fminf(flt(a), flt(a + 1))); return 0; }
+SFN(c_exp2f) { return_double(exp2f(flt(a))); return 0; }
+SFN(c_log2f) { return_double(log2f(flt(a))); return 0; }
+SFN(c_truncf) { return_double(truncf(flt(a))); return 0; }
+SFN(c_fmaf) { return_double(fmaf(flt(a), flt(a + 1), flt(a + 2))); return 0; }
+SFN(c_fma) { return_double(fma(dbl(a), dbl(a + 2), dbl(a + 4))); return 0; }
+SFN(c_modf) { double ip, r = modf(dbl(a), &ip); memcpy(P(a[2]), &ip, 8); return_double(r); return 0; }
+SFN(c_dsign) { return signbit(dbl(a)) ? 0x8000 : 0; }
+SFN(c_fdsign) { return signbit(flt(a)) ? 0x8000 : 0; }
+SFN(c_strtof_l) { char *s = P(a[0]), *e; float v = strtof(s, &e); end_out(a[1], s, e); return_double(v); return 0; }
+SFN(c_strcat) { strcat(P(a[0]), P(a[1])); return a[0]; }
+SFN(c_strpbrk) { return G(strpbrk(P(a[0]), P(a[1]))); }
+SFN(c_bsearch)         /* (key, base, count, size, compare): the comparator is the caller's */
+{
+    uint32_t lo = 0, hi = a[2];
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2, at = a[1] + mid * a[3];
+        int c = (int32_t)guest_call(a[4], 2, a[0], at);
+        if (!c) return at;
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
+    return 0;
+}
 SFN(c_strrchr) { return G(strrchr(P(a[0]), (int)a[1])); }
 /* qsort(base, count, size, compare): the comparison is the caller's 32-bit routine, so the sorting is done here
  * (a plain merge sort, which also keeps equal elements in order) and it is called for every pair. */
@@ -321,6 +346,9 @@ static uint32_t open_stream(const char *name, const char *mode)
 SFN(c_fopen) { return open_stream(P(a[0]), P(a[1])); }
 SFN(c_wfopen) { char *n = narrow_dup(P(a[0])), *m = narrow_dup(P(a[1])); uint32_t r = open_stream(n, m); free(n); free(m); return r; }
 SFN(c_fclose) { FILE *f = host_file(a[0]); if (!f) return (uint32_t)-1; int r = f == stdin || f == stderr ? 0 : fclose(f); if (f != stdin && f != stderr) lfree(P(a[0])); return (uint32_t)r; }
+SFN(c_ferror) { FILE *f = host_file(a[0]); return f ? (uint32_t)ferror(f) : 0; }
+SFN(c_feof) { FILE *f = host_file(a[0]); return f ? (uint32_t)feof(f) : 1; }
+SFN(c_clearerr) { FILE *f = host_file(a[0]); if (f) clearerr(f); return 0; }
 SFN(c_fflush) { FILE *f = host_file(a[0]); return (uint32_t)(f ? fflush(f) : fflush(NULL)); }
 SFN(c_fputc) { FILE *f = host_file(a[1]); return f ? (uint32_t)fputc((int)a[0], f) : (uint32_t)-1; }
 SFN(c_fputwc) { FILE *f = host_file(a[1]); uint16_t c = (uint16_t)a[0]; if (!f) return 0xffff; fputc(c < 0x100 ? c : '?', f); return c; }
@@ -546,6 +574,10 @@ const struct import_def ucrt_defs[] = {
     {C,"acos",-1,c_acos}, {C,"asin",-1,c_asin}, {C,"atan",-1,c_atan}, {C,"atan2",-1,c_atan2}, {C,"ceil",-1,c_ceil}, {C,"floor",-1,c_floor},
     {C,"fmax",-1,c_fmax}, {C,"fmin",-1,c_fmin}, {C,"log",-1,c_log}, {C,"log2",-1,c_log2}, {C,"pow",-1,c_pow}, {C,"lrint",-1,c_lrint},
     {C,"_dclass",-1,c_dclass}, {C,"_fdclass",-1,c_fdclass}, {C,"calloc",-1,c_calloc}, {C,"_recalloc",-1,c_recalloc},
+    {C,"fmaxf",-1,c_fmaxf}, {C,"fminf",-1,c_fminf}, {C,"exp2f",-1,c_exp2f}, {C,"log2f",-1,c_log2f}, {C,"truncf",-1,c_truncf},
+    {C,"fmaf",-1,c_fmaf}, {C,"fma",-1,c_fma}, {C,"modf",-1,c_modf}, {C,"_dsign",-1,c_dsign}, {C,"_fdsign",-1,c_fdsign},
+    {C,"_strtof_l",-1,c_strtof_l}, {C,"strcat",-1,c_strcat}, {C,"strpbrk",-1,c_strpbrk}, {C,"bsearch",-1,c_bsearch},
+    {C,"ferror",-1,c_ferror}, {C,"feof",-1,c_feof}, {C,"clearerr",-1,c_clearerr},
     {C,"isprint",-1,c_isprint}, {C,"strcspn",-1,c_strcspn}, {C,"strrchr",-1,c_strrchr}, {C,"qsort",-1,c_qsort},
     {"ntdll.dll","_vsnprintf",-1,c_nt_vsnprintf},
     {C,"cos",-1,c_cos}, {C,"sin",-1,c_sin}, {C,"tan",-1,c_tan}, {C,"tanh",-1,c_tanh}, {C,"exp",-1,c_exp}, {C,"sqrt",-1,c_sqrt},

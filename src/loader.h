@@ -104,6 +104,7 @@ int module_is_loaded(uint32_t base);
 const char *module_file_name(uint32_t base);
 const char *module_containing(uint32_t addr, uint32_t *offset);
 const char *module_rel_at(uint32_t addr);
+int module_list(uint32_t *out, int max);
 void module_tls_attach(void);
 void module_load_plugins(void);
 int module_check_plugins(void);                            /* --check-mods: report what each plugin lacks, loading nothing */
