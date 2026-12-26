@@ -12,22 +12,37 @@ ifeq ($(BUNDLE),1)
 BUNDLE_OBJ = build/bundle.o
 endif
 
+# A d3dx9_43.dll built by Wine (LGPL) that lies in third_party/dx9 is packed in as well, for mods with their own
+# shaders. D3DX=/path/to/d3dx9_43.dll names one elsewhere, D3DX=none leaves it out. Without it gta_sa looks for
+# the file at run time (beside the mod, SA_D3DX_LIB, Wine's folders).
+D3DX ?= $(wildcard third_party/dx9/d3dx9_43.dll)
+ifeq ($(D3DX),none)
+override D3DX =
+endif
+ifneq ($(D3DX),)
+D3DX_OBJ = build/d3dx.o
+endif
+
 all: gta_sa
 
 # One file: the loader, by default with the three DXVK libraries and their licence notices inside.
-gta_sa: $(OBJ) $(BUNDLE_OBJ) build/bundle-$(BUNDLE).stamp
-	$(CXX) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(BUNDLE_OBJ) $(LIBS) -ldl -lm
+gta_sa: $(OBJ) $(BUNDLE_OBJ) $(D3DX_OBJ) build/bundle-$(BUNDLE)-$(if $(D3DX),d,n).stamp
+	$(CXX) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(BUNDLE_OBJ) $(D3DX_OBJ) $(LIBS) -ldl -lm
 	@# Some distributions (CachyOS's v3/v4 editions) stamp every program they link with "needs a recent
 	@# processor", although this code uses nothing beyond plain x86-64. Drop the stamp so the program
 	@# is not refused on older processors because of where it was built.
 	-objcopy --remove-section=.note.gnu.property $@
-build/bundle-$(BUNDLE).stamp:
+build/bundle-$(BUNDLE)-$(if $(D3DX),d,n).stamp:
 	@mkdir -p build
 	@rm -f build/bundle-*.stamp
 	@touch $@
 build/notices.txt: tools/NOTICES.txt
 	@mkdir -p build
 	cat tools/NOTICES.txt third_party/dxvk-native-3.1.1/usr/include/dxvk/README.md third_party/dxvk-native-3.1.1/usr/include/dxvk/COPYING.MinGW-w64.txt > $@
+build/d3dx.o: src/d3dx.S tools/d3dx-notice.sh $(D3DX)
+	@mkdir -p build
+	tools/d3dx-notice.sh "$(D3DX)" > build/d3dx-notice.txt
+	$(CC) -c -DD3DX_FILE='"$(D3DX)"' -o $@ src/d3dx.S
 build/bundle.o: src/bundle.S build/notices.txt
 	$(CC) -c -o $@ $<
 build/%.o: src/%.c src/loader.h

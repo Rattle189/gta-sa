@@ -181,11 +181,19 @@ starts without it. Those DLLs are not part of this program.
 helper library `d3dx9_NN.dll` for more than the few functions this program has of its own (effect
 files, meshes, texture loading). That library is not part of this program. A real one is used when
 there is one, looked for in this order: the file named in `SA_D3DX_LIB`, a `d3dx9_NN.dll` beside the
-mod or the game, then the free build that Wine installs (`$WINEPREFIX` or `~/.wine` under
+mod or the game, the copy packed into `gta_sa` (see below), then the free build that Wine installs (`$WINEPREFIX` or `~/.wine` under
 `drive_c/windows/syswow64`, then `/usr/lib/wine/i386-windows`). The file is only read, Wine itself
 is not started, and the terminal names the file in use. Without one the plugin is left out with a
 line that says so and the game starts without it; `SA_D3DX_LIB=none` forces that. PNG textures such
 mods load are read with the system's libpng.
+
+Wine's build of `d3dx9_43.dll` is free software (LGPL 2.1 or later) and can be packed into `gta_sa`
+so that machines without Wine run such mods too. The build scripts do that when the file lies in
+`third_party/dx9/d3dx9_43.dll`, or when `--d3dx FILE` names one (for example
+`/usr/lib/wine/i386-windows/d3dx9_43.dll`); `--no-bundle-d3dx` leaves it out. Only a file built by
+Wine is accepted: Microsoft's own may not be passed on and is refused. The licence text and the
+Wine version go in with it and `./gta_sa --licenses` prints them. The file is not kept in this
+repository.
 
 Such mods need the Vulkan renderer (DXVK). The loader's own OpenGL renderer translates the game's
 shaders, not shader model 3 with its extra inputs, so under `-opengl` the mod loads but its picture

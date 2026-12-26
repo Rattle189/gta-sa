@@ -802,6 +802,7 @@ void loader_restart(void)
 }
 
 extern const char bundle_notices[] __attribute__((weak));
+extern const char bundle_d3dx_notice[] __attribute__((weak));
 static int is_file(const char *p) { struct stat st; return !stat(p, &st) && S_ISREG(st.st_mode); }
 static int exe_in(char *out, const char *dir)
 {
@@ -944,6 +945,7 @@ int main(int argc, char **argv)
         else if (!strcmp(o, "game") && i + 1 < argc) { path = argv[++i]; save_game = 1; }
         else if (!strcmp(o, "licenses") || !strcmp(o, "licences")) {
             if (bundle_notices) fputs(bundle_notices, stdout);
+            if (bundle_d3dx_notice) fputs(bundle_d3dx_notice, stdout);
             else puts("This build has no libraries packed into it: DXVK is loaded from the third_party folder beside it,\nwhere its licence is found.");
             exit(0);
         }

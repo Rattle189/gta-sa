@@ -8,6 +8,7 @@
  * stops with the function's name when it is actually called, so a plugin
  * that never reaches a missing function still works. */
 #define _GNU_SOURCE
+#include <sys/mman.h>
 #include "loader.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -103,8 +104,9 @@ static uint32_t export_of(struct module *m, const char *name)
 }
 uint32_t module_export(uint32_t base, const char *name) { struct module *m = module_at(base); return m ? export_of(m, name) : 0; }
 
-/* A real d3dx9_NN.dll: beside the mod or the game, one named in SA_D3DX_LIB ("none" for none at all), or the free
- * build that Wine installs. The file is only read. */
+extern const unsigned char bundle_d3dx[] __attribute__((weak)), bundle_d3dx_end[] __attribute__((weak));
+/* A real d3dx9_NN.dll: beside the mod or the game, one named in SA_D3DX_LIB ("none" for none at all), the copy packed into this
+ * program when it was built with one, or the free build that Wine installs. The file is only read. */
 static int find_d3dx(const char *dll, char *path, size_t n)
 {
     const char *named = getenv("SA_D3DX_LIB"), *prefix = getenv("WINEPREFIX"), *home = getenv("HOME"); char tries[4][PATH_MAX]; struct stat st;
@@ -112,6 +114,16 @@ static int find_d3dx(const char *dll, char *path, size_t n)
     if (named && !strcmp(named, "none")) return 0;
     if (named && !stat(named, &st)) { snprintf(path, n, "%s", named); return 1; }
     if (loader_find_file(dll, path, n)) return 1;
+    if (bundle_d3dx && !strcasecmp(dll, "d3dx9_43.dll")) {      /* the copy packed into this program, handed over as a file */
+        static int fd = -1;
+        if (fd < 0) {
+            size_t len = bundle_d3dx_end - bundle_d3dx, done = 0; ssize_t w;
+            fd = memfd_create("d3dx9_43.dll", MFD_CLOEXEC);
+            while (fd >= 0 && done < len && (w = write(fd, bundle_d3dx + done, len - done)) > 0) done += w;
+            if (fd >= 0 && done < len) { close(fd); fd = -1; }
+        }
+        if (fd >= 0) { snprintf(path, n, "/proc/self/fd/%d", fd); return 1; }
+    }
     snprintf(tries[0], PATH_MAX, "%s/drive_c/windows/syswow64/%s", prefix ? prefix : "", dll);
     snprintf(tries[1], PATH_MAX, "%s/.wine/drive_c/windows/syswow64/%s", home ? home : "", dll);
     snprintf(tries[2], PATH_MAX, "/usr/lib/wine/i386-windows/%s", dll);
@@ -133,7 +145,7 @@ static uint32_t resolve(const char *dll, const char *name, struct module *for_wh
         static int told; char path[PATH_MAX * 2] = "";
         find_d3dx(dll, path, sizeof path);
         if (*path) {
-            if (!told++) LOG("%s needs %s: using %s", for_whom ? for_whom->name : "a plugin", dll, path);
+            if (!told++) LOG("%s needs %s: using %s", for_whom ? for_whom->name : "a plugin", dll, !strncmp(path, "/proc/self/fd/", 14) ? "the copy of Wine's free build packed into this program" : path);
             uint32_t base = module_load_file(path, dll);
             m = base ? module_at(base) : NULL;
         }
