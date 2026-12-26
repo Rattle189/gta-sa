@@ -87,6 +87,7 @@ Without a path the game is looked for in `SA_GAME_EXE`, the place saved with `--
 | `-fps N` | hold the game to N evenly paced frames per second |
 | `-reverb N` | strength of the indoor reverb in percent (0 turns it off) |
 | `-memlog` | one line a second about the game's memory, see [Watching memory](#watching-memory) |
+| `-streammem MB` | memory for loaded models and textures (default 1024; `0` keeps the game's own 50) |
 | `-addrspace MB` | keep the game inside MB megabytes of address space (default 3840) |
 | `-no-traffic-variety` | let the game pick traffic cars its own way |
 | `-gamedir DIR ... -- args` | run a helper program that belongs to the game in DIR |
@@ -242,9 +243,11 @@ which other plugins may use too.
 
 ## Tuning
 
-**Limits and traffic.** For 1.0 US the loader raises three of the game's fixed limits at start
-(tasks 500 to 2000, events 200 to 800, vehicle structures 50 to 127); `SA_STOCK_LIMITS=1` keeps the
-originals. It also makes car models that are already on the road less likely to be picked for the
+**Limits and traffic.** For 1.0 US the loader raises some of the game's fixed limits at start
+(tasks 500 to 2000, events 200 to 800, collision models 10150 to 20000, vehicle structures 50 to
+127) and its streaming memory from 50 to 1024 MiB; `SA_STOCK_LIMITS=1` keeps the originals.
+`-streammem MB` picks another streaming size. A plugin that sets the same values, or a `memory`
+line in the game's `stream.ini`, still wins. It also makes car models that are already on the road less likely to be picked for the
 next traffic car; `-no-traffic-variety` switches that off.
 
 **Speed.** Each call from the game into the loader switches between 32-bit and 64-bit code. On

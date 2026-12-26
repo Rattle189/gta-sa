@@ -202,11 +202,13 @@ void loader_frame_tick(void)
  * SA_STOCK_LIMITS=1 keeps the game's own sizes. */
 static int reference_records = 3000;
 static time_t start_time;
+static int stream_mb = -1, addrspace_mb = 3840;   /* -streammem and -addrspace */
 static void raise_game_limits(void)
 {
     static const struct { uint32_t at, was, now; const char *what; } limits[] = {
         { 0x55113e, 500, 2000, "tasks" },
         { 0x551176, 200, 800, "events" },
+        { 0x551106, 10150, 20000, "collision models" },
     };
     /* One structure per loaded vehicle model, 50 in the game: "push 50" with a one-byte operand, so 127 is the most it can say. */
     if (image_base == 0x400000 && image_size >= 0x200000 && !getenv("SA_STOCK_LIMITS")) {
@@ -219,6 +221,18 @@ static void raise_game_limits(void)
         if (q[0] != 0x68 || v != limits[i].was) continue;           /* push <count> */
         memcpy(q + 1, &limits[i].now, 4);
         LOG("room for %s raised from %u to %u", limits[i].what, limits[i].was, limits[i].now);
+    }
+    /* Streaming memory: how many bytes of models and textures the game keeps loaded before it throws some out. Its
+     * start-up routine sets 50 MiB ("mov [limit], 0x3200000" at 0x5b8e64), which high-resolution mods overrun at once;
+     * the game then drops what it has just loaded and things stay undrawn. A plugin that patches the same instruction
+     * or writes the limit later still wins, and so does a "memory" line in the game's stream.ini. */
+    {
+        uint8_t *q = P(0x5b8e64); uint32_t v; memcpy(&v, q + 6, 4);
+        int mb = stream_mb >= 0 ? stream_mb : addrspace_mb >= 3072 ? 1024 : addrspace_mb / 4;
+        if (mb && q[0] == 0xc7 && q[1] == 0x05 && *(uint32_t *)(q + 2) == 0x8A5A80 && v == 0x3200000) {
+            v = (uint32_t)mb << 20; memcpy(q + 6, &v, 4);
+            LOG("streaming memory raised from 50 to %d MiB (-streammem MB changes it, -streammem 0 keeps the game's own)", mb);
+        }
     }
     /* Entity reference records: 3000 in a fixed table, used only as a linked list. The routine at 0x5719b0 strings
      * them together: "mov eax, table / mov [free], eax / mov edx, 3000 / ... / mov [last record], 0". When the
@@ -846,6 +860,8 @@ static void usage(const char *self, int code)
         "                       steers it away from models that are already on the road)\n"
         "  -memlog              write one line a second about the game's memory (address space, heap,\n"
         "                       stacks, streaming, pools) to ~/.local/share/gta_sa-linux/memlog-<time>.csv\n"
+        "  -streammem MB        memory for loaded models and textures (default 1024; the game's own is 50,\n"
+        "                       which -streammem 0 keeps). A mod or stream.ini that sets it still wins\n"
         "  -addrspace MB        keep the game inside MB megabytes of address space (2048 imitates a\n"
         "                       32-bit Windows; the default is 3840)\n"
         "  --check-mods         list what each plugin in the mods folder needs that the loader\n"
@@ -913,7 +929,12 @@ int main(int argc, char **argv)
         else if (!strcmp(o, "addrspace")) {
             int mb = number_arg(argc, argv, &i, argv[0]);
             if (mb < 1024 || mb > 3840) { fprintf(stderr, "%s: -addrspace takes megabytes from 1024 to 3840\n\n", argv[0]); usage(argv[0], 2); }
+            addrspace_mb = mb;
             low_set_limit((uint32_t)mb << 20); LOG("the game is kept below %d MiB of address space, as asked", mb);
+        }
+        else if (!strcmp(o, "streammem")) {
+            stream_mb = number_arg(argc, argv, &i, argv[0]);
+            if (stream_mb && (stream_mb < 50 || stream_mb > 2048)) { fprintf(stderr, "%s: -streammem takes megabytes from 50 to 2048, or 0 for the game's own 50\n\n", argv[0]); usage(argv[0], 2); }
         }
         else if (!strcmp(o, "game") && i + 1 < argc) { path = argv[++i]; save_game = 1; }
         else if (!strcmp(o, "licenses") || !strcmp(o, "licences")) {
