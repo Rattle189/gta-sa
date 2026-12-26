@@ -230,6 +230,18 @@ static void raise_game_limits(void)
         uint8_t *q = P(0x5b8e64); uint32_t v; memcpy(&v, q + 6, 4);
         int mb = stream_mb >= 0 ? stream_mb : addrspace_mb >= 3072 ? 1024 : addrspace_mb / 4;
         if (mb && q[0] == 0xc7 && q[1] == 0x05 && *(uint32_t *)(q + 2) == 0x8A5A80 && v == 0x3200000) {
+            /* Seven places compare the bytes in use with a target as signed numbers ("cmp eax, reg / jl" after reading
+             * 0x8E4CB4), which goes wrong from 2048 MiB on: a target of 2 GiB or more counts as negative, so the
+             * clean-up routines never think they are done and throw out all they can reach. Make them unsigned
+             * (jl -> jb, jge -> jae); the routine that calls them (0x40e125) compares unsigned already. */
+            static const struct { uint32_t at; uint8_t len, was[2], now[2]; } cmp[] = {
+                { 0x4099c0, 1, { 0x7c }, { 0x72 } }, { 0x409a69, 1, { 0x7c }, { 0x72 } }, { 0x40d2c8, 1, { 0x7c }, { 0x72 } },
+                { 0x40d3a7, 1, { 0x7c }, { 0x72 } }, { 0x40d7ce, 2, { 0x0f, 0x8c }, { 0x0f, 0x82 } },
+                { 0x40e0ff, 1, { 0x7c }, { 0x72 } }, { 0x40e115, 1, { 0x7d }, { 0x73 } } };
+            int ok = 1;
+            for (unsigned i = 0; i < sizeof cmp / sizeof *cmp; i++) if (memcmp(P(cmp[i].at), cmp[i].was, cmp[i].len)) ok = 0;
+            if (ok) for (unsigned i = 0; i < sizeof cmp / sizeof *cmp; i++) memcpy(P(cmp[i].at), cmp[i].now, cmp[i].len);
+            else if (mb > 2047) { LOG("streaming memory kept to 2047 MiB: this executable's comparisons are not the known ones"); mb = 2047; }
             v = (uint32_t)mb << 20; memcpy(q + 6, &v, 4);
             LOG("streaming memory raised from 50 to %d MiB (-streammem MB changes it, -streammem 0 keeps the game's own)", mb);
         }
@@ -940,7 +952,7 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(o, "streammem")) {
             if (i + 1 < argc && !strcmp(argv[i + 1], "0")) { stream_mb = 0; i++; } else stream_mb = number_arg(argc, argv, &i, argv[0]);
-            if (stream_mb && (stream_mb < 50 || stream_mb > 2048)) { fprintf(stderr, "%s: -streammem takes megabytes from 50 to 2048, or 0 for the game's own 50\n\n", argv[0]); usage(argv[0], 2); }
+            if (stream_mb && (stream_mb < 50 || stream_mb > 3840)) { fprintf(stderr, "%s: -streammem takes megabytes from 50 to 3840, or 0 for the game's own 50\n\n", argv[0]); usage(argv[0], 2); }
         }
         else if (!strcmp(o, "game") && i + 1 < argc) { path = argv[++i]; save_game = 1; }
         else if (!strcmp(o, "licenses") || !strcmp(o, "licences")) {
