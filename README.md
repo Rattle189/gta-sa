@@ -21,8 +21,9 @@ figures and `tools/memhud` are for 1.0 US only.
 9. [Co-op (SA:COOP)](#co-op-sacoop)
 10. [Watching memory](#watching-memory)
 11. [Tuning](#tuning)
-12. [Windows players (a rescue attempt)](#windows-players-a-rescue-attempt)
-13. [For developers](#for-developers)
+12. [Notable fixes](#notable-fixes)
+13. [Windows players (a rescue attempt)](#windows-players-a-rescue-attempt)
+14. [For developers](#for-developers)
 
 ## Quick start
 
@@ -149,7 +150,7 @@ reliable here.
 
 DirectSound buffers are mixed by the loader and played through SDL, with volume, pan, pitch and 3D
 placement. The game's EAX 4 reverb is approximated by a small built-in reverb and its parametric
-equaliser is applied; there is no Doppler effect. `-reverb N` sets the strength,
+equalisers are applied (see [Notable fixes](#notable-fixes) for Radio EQ); there is no Doppler effect. `-reverb N` sets the strength,
 `SA_NO_REVERB=1` turns it off, `SA_REVERB_ONLY=1` plays it alone, `SA_EAX_TRACE=1` logs the settings
 the game sends.
 
@@ -293,6 +294,40 @@ next traffic car; `-no-traffic-variety` switches that off.
 processors with FSGSBASE (Intel since Ivy Bridge, AMD since Zen) this needs no system call, and four
 tiny Windows functions the game calls by the hundred thousand per frame are plain 32-bit code with no
 switch at all. `SA_NO_FSGSBASE=1` and `SA_NO_FAST_CALLS=1` turn these off.
+
+## Notable fixes
+
+Places where `gta_sa` deliberately does more than pass the game's calls along, because the game or a
+mod would otherwise misbehave. Each is only applied when the expected instructions are found, says so
+in the terminal, and has a switch to turn it off.
+
+**Radio EQ.** The game puts two equaliser bands on the radio and stacks them: on a motorbike both cut
+the bass (about 20 dB at 80 Hz, fading out by 600 Hz), in a car both lift it slightly (about 3 dB).
+Both bands are applied. The effect is bass only, so talk stations hardly change, and small speakers
+hide it. `SA_EQLOG=1` logs every equaliser call and the radio's state.
+
+**Radio in the audio settings while the game keeps running.** The game only leaves a playing station
+alone, and only handles the menu's station changes, when it is paused. A mod that keeps the game
+running while the menu is open (co-op has to) made the radio restart in the audio settings without
+its bass mode, lose Radio EQ for good, and ignore station changes there. An open menu now counts as a
+pause for those two checks, so the music carries on into the menu, Radio EQ follows its switch live,
+and stations can be changed. Single player is unchanged. `SA_STOCK_RADIO=1` keeps the game's own
+checks.
+
+**Game limits.** Several fixed-size pools are raised at start (see [Tuning](#tuning)), enough for
+heavier mod sets and for Proper Shaders not to ask for a limit adjuster. `SA_STOCK_LIMITS=1` keeps
+the game's own sizes.
+
+**Streaming memory above 2 GiB.** The game compares its streaming counter as a signed number, which
+goes wrong past 2047 MiB. Those comparisons are made unsigned, so `-streammem` takes up to 3840.
+
+**ImVehFt emergency lights.** Vehicles whose model has no `light_em` parts for the lights an `.eml`
+file lists made the mod read a null pointer as soon as their siren came on. Those lights are left
+out instead (see [Mods](#mods)).
+
+**Device reset with an overlay loaded.** DXVK refuses to reset the display while a plugin still
+holds certain objects, which broke resolution changes with in-game overlays. DXVK is told not to
+count those (`DXVK_CONFIG` is only set when you have not set it yourself).
 
 ## Windows players (a rescue attempt)
 
