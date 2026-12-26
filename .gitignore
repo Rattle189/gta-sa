@@ -10,3 +10,4 @@
 !/tools/
 /tools/memhud/build/
 /tools/memhud/memhud.asi
+.testdata/

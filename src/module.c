@@ -305,11 +305,13 @@ static int load_plugins_in(const char *dir)
     return count;
 }
 /* Plugins sit at the top of the mods folder or in its "scripts" folder, as with the usual ASI loaders. */
+void module_check_archives(void);
 void module_load_plugins(void)
 {
     char dir[PATH_MAX], sub[PATH_MAX + 16]; loader_mods_dir(dir, sizeof dir);
     snprintf(sub, sizeof sub, "%s/scripts", dir);
     int count = load_plugins_in(dir) + load_plugins_in(sub);
+    module_check_archives();
     if (count) LOG("%d plugin%s loaded from %s", count, count == 1 ? "" : "s", dir);
 }
 
@@ -389,6 +391,49 @@ static int check_plugins_in(const char *dir, const char *rel, int *seen)
     if (n >= 0) free(list);
     return bad;
 }
+/* Model archives (.img, version 2: "VER2", a count, then 32 bytes per file with its place and size in 2048-byte
+ * sectors) below dir. One whose directory lists files beyond the end of the archive was cut short while it was
+ * downloaded or unpacked, and the game waits forever or crashes when it asks for one of those files. */
+static int check_archives_in(const char *dir, const char *rel, int to_log)
+{
+    char here[PATH_MAX * 2]; snprintf(here, sizeof here, "%s%s%s", dir, *rel ? "/" : "", rel);
+    struct dirent **list; int n = scandir(here, &list, NULL, by_name), bad = 0;
+    for (int i = 0; i < n; i++) {
+        const char *name = list[i]->d_name, *dot = strrchr(name, '.'); char path[PATH_MAX * 3], sub[PATH_MAX * 2]; struct stat st;
+        snprintf(path, sizeof path, "%s/%s", here, name); snprintf(sub, sizeof sub, "%s%s%s", rel, *rel ? "/" : "", name);
+        if (strcmp(name, ".") && strcmp(name, "..") && !stat(path, &st)) {
+            if (S_ISDIR(st.st_mode)) bad += check_archives_in(dir, sub, to_log);
+            else if (dot && !strcasecmp(dot, ".img")) {
+                FILE *f = fopen(path, "rb"); uint32_t head[2] = { 0, 0 };
+                if (f && fread(head, 4, 2, f) == 2 && head[0] == 0x32524556 && head[1] && head[1] <= 2000000) {
+                    uint32_t *e = malloc((size_t)head[1] * 32); uint64_t need = 0; unsigned cut = 0;
+                    if (e && fread(e, 32, head[1], f) == head[1])
+                        for (uint32_t k = 0; k < head[1]; k++) {
+                            uint16_t a = (uint16_t)e[k * 8 + 1], b = (uint16_t)(e[k * 8 + 1] >> 16);
+                            uint64_t end = ((uint64_t)e[k * 8] + (a > b ? a : b)) * 2048;
+                            if (end > need) need = end;
+                            cut += end > (uint64_t)st.st_size;
+                        }
+                    free(e);
+                    if (cut) {
+                        bad++;
+                        if (to_log) LOG("WARNING: the archive %s is incomplete: it is %.2f GiB but its contents need %.2f GiB, and %u of its %u files lie beyond its end. "
+                                        "It was cut short while being downloaded or unpacked; the game may wait forever or crash until it is replaced by a whole copy.",
+                                        sub, st.st_size / 1073741824.0, need / 1073741824.0, cut, head[1]);
+                        else printf("%s\n    INCOMPLETE: the file is %.2f GiB but its contents need %.2f GiB; %u of its %u files lie beyond its end.\n"
+                                    "    It was cut short while being downloaded or unpacked. Unpack or download it again.\n",
+                                    sub, st.st_size / 1073741824.0, need / 1073741824.0, cut, head[1]);
+                    }
+                }
+                if (f) fclose(f);
+            }
+        }
+        free(list[i]);
+    }
+    if (n >= 0) free(list);
+    return bad;
+}
+void module_check_archives(void) { char dir[PATH_MAX]; loader_mods_dir(dir, sizeof dir); check_archives_in(dir, "", 1); }
 int module_check_plugins(void)
 {
     char dir[PATH_MAX]; loader_mods_dir(dir, sizeof dir);
@@ -400,7 +445,10 @@ int module_check_plugins(void)
     else printf("\n%d of %d plugins import functions the loader lacks. Such a plugin still loads, and often\n"
                 "works: the game only stops if it actually calls one of them. Functions a plugin looks up\n"
                 "by name while running are not in this list.\n", bad, seen);
-    return bad;
+    printf("\nModel archives (.img)\n\n");
+    int cut = check_archives_in(dir, "", 0);
+    if (!cut) printf("None is cut short.\n");
+    return bad + cut;
 }
 
 /* ---- resources -------------------------------------------------------------

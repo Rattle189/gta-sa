@@ -569,6 +569,41 @@ FN(k_WriteFile) {
 }
 FN(k_SetEndOfFile) { struct handle *h = get_handle(a[0], H_FILE); return h && !ftruncate(h->fd, lseek(h->fd, 0, SEEK_CUR)); }
 FN(k_FlushFileBuffers) { return 1; }
+/* The Windows name of a host path: the reverse of host_path_ex, for paths inside the folders the game can see. */
+static int win_path_of(const char *host, char *out, size_t size)
+{
+    init_dirs();
+    static char real_mods[PATH_MAX], real_game[PATH_MAX], real_user[PATH_MAX], real_saves[PATH_MAX];
+    if (!*real_game) { if (!realpath(mods_dir, real_mods)) strcpy(real_mods, mods_dir); if (!realpath(game_dir, real_game)) strcpy(real_game, game_dir);
+                       if (!realpath(user_dir, real_user)) strcpy(real_user, user_dir); if (!realpath(loader_saves_dir(), real_saves)) strcpy(real_saves, loader_saves_dir()); }
+    const struct { const char *host, *win; } roots[] = { { real_mods, VROOT }, { real_game, VROOT }, { real_saves, VUSER "\\GTA San Andreas User Files" }, { real_user, VUSER },
+                                                        { mods_dir, VROOT }, { game_dir, VROOT }, { user_dir, VUSER } };
+    for (size_t i = 0; i < sizeof roots / sizeof roots[0]; i++) {
+        size_t n = strlen(roots[i].host);
+        if (n && !strncmp(host, roots[i].host, n) && (!host[n] || host[n] == '/')) {
+            snprintf(out, size, "%s%s", roots[i].win, host + n);
+            for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
+            return 1;
+        }
+    }
+    return 0;
+}
+/* GetFinalPathNameByHandleW(file, buffer, size in characters, flags): the full name of an open file. Flag 4 asks
+ * for the name without the drive; otherwise it starts with \\?\ as documented. */
+FN(k_GetFinalPathNameByHandleW)
+{
+    struct handle *h = get_handle(a[0], H_FILE); char link[64], host[PATH_MAX], win[PATH_MAX + 16], full[PATH_MAX + 32]; ssize_t n;
+    if (!h || h->fd < 0) { set_err(6); return 0; }
+    snprintf(link, sizeof link, "/proc/self/fd/%d", h->fd);
+    if ((n = readlink(link, host, sizeof host - 1)) <= 0) { set_err(6); return 0; }
+    host[n] = 0;
+    if (!win_path_of(host, win, sizeof win)) { set_err(2); return 0; }
+    if ((a[3] & 7) == 4) snprintf(full, sizeof full, "%s", win + 2); else snprintf(full, sizeof full, "\\\\?\\%s", win);
+    size_t len = strlen(full);
+    if (a[2] < len + 1 || !a[1]) return (uint32_t)len + 1;       /* too small: the size that is needed */
+    uint16_t *o = P(a[1]); for (size_t i = 0; i <= len; i++) o[i] = (uint8_t)full[i];
+    return (uint32_t)len;
+}
 FN(k_CreateFileW) { const uint16_t *w = P(a[0]); size_t n = 0; while (w[n]) n++;
                     char *name = lalloc(n + 1, 0); for (size_t k = 0; k <= n; k++) name[k] = w[k] < 0x80 ? (char)w[k] : '?';
                     uint32_t args[7]; memcpy(args, a, sizeof args); args[0] = G(name);
@@ -627,7 +662,13 @@ FN(k_GetLogicalDriveStringsA) { if (a[0] >= 5) memcpy(P(a[1]), "C:\\\0", 5); ret
 FN(k_GetOverlappedResult) { if (a[2]) *(uint32_t *)P(a[2]) = ((uint32_t *)P(a[1]))[1]; return 1; }
 FN(k_ReadFile) {
     struct handle *h = get_handle(a[0], H_FILE);
-    if (!h) { set_err(6); return 0; }
+    if (!h) {                                  /* a caller that retries this forever would hang without a word */
+        static unsigned streak;
+        if (__atomic_add_fetch(&streak, 1, __ATOMIC_RELAXED) == 2000)
+            LOG("WARNING: the game or a plugin keeps reading from a file that is not open (handle %#x, asked from %#x). "
+                "If the game now stands still, it is waiting for that read. An incomplete mod archive is the usual cause.", a[0], a[-1]);
+        set_err(6); return 0;
+    }
     uint32_t *ov = P(a[4]);
     ssize_t n = a[4] ? pread(h->fd, P(a[1]), a[2], ov[2] | (uint64_t)ov[3] << 32) : read(h->fd, P(a[1]), a[2]);
     if (n < 0) { set_err(30); return 0; }
@@ -755,7 +796,7 @@ const struct import_def import_defs[] = {
     {K,"OutputDebugStringA",1,k_OutputDebugStringA}, {K,"OutputDebugStringW",1,k_OutputDebugStringW}, {K,"HeapValidate",3,k_HeapValidate},
     {K,"HeapQueryInformation",5,k_HeapQueryInformation}, {"ntdll.dll","RtlUnwind",4,NULL}, {K,"GetLocalTime",1,k_GetLocalTime}, {K,"CreateDirectoryA",2,k_CreateDirectoryA},
     {K,"GetUserDefaultLCID",0,k_GetLCID}, {K,"GetSystemDefaultLCID",0,k_GetLCID}, {K,"SetStdHandle",2,NULL},
-    {K,"CreateEventA",4,k_CreateEventA}, {K,"GetVolumeInformationA",8,NULL}, {K,"GetDriveTypeA",1,k_GetDriveTypeA},
+    {K,"GetFinalPathNameByHandleW",4,k_GetFinalPathNameByHandleW}, {K,"CreateEventA",4,k_CreateEventA}, {K,"GetVolumeInformationA",8,NULL}, {K,"GetDriveTypeA",1,k_GetDriveTypeA},
     {K,"GetLogicalDriveStringsA",2,k_GetLogicalDriveStringsA}, {K,"SetErrorMode",1,k_SetErrorMode}, {K,"GlobalMemoryStatus",1,k_GlobalMemoryStatus},
     {K,"GetVersionExA",1,k_GetVersionExA}, {K,"GetCommandLineA",0,k_GetCommandLineA}, {K,"GetFullPathNameA",4,k_GetFullPathNameA},
     {K,"GetSystemInfo",1,k_GetSystemInfo}, {K,"IsProcessorFeaturePresent",1,k_IsProcessorFeaturePresent},

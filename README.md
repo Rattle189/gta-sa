@@ -167,6 +167,11 @@ lists the Windows functions each one needs that the loader lacks. Nothing is loa
 plugin with missing functions still loads; the game only stops, naming the function, if the plugin
 calls one.
 
+**Cut-short archives.** The same check, and every start of the game, also reads the directory of
+each `.img` archive below the mods folder and names any whose contents reach beyond the end of the
+file: such an archive was cut short while being downloaded or unpacked, and the game waits forever
+or crashes when it needs one of the missing files.
+
 **Visual C++ runtimes.** A plugin that needs Microsoft's runtime as separate DLLs (`MSVCR100.dll`,
 `MSVCP140.dll` and the like) is left out with a line that names it and the runtime, and the game
 starts without it. Those DLLs are not part of this program.
