@@ -933,7 +933,7 @@ int main(int argc, char **argv)
             low_set_limit((uint32_t)mb << 20); LOG("the game is kept below %d MiB of address space, as asked", mb);
         }
         else if (!strcmp(o, "streammem")) {
-            stream_mb = number_arg(argc, argv, &i, argv[0]);
+            if (i + 1 < argc && !strcmp(argv[i + 1], "0")) { stream_mb = 0; i++; } else stream_mb = number_arg(argc, argv, &i, argv[0]);
             if (stream_mb && (stream_mb < 50 || stream_mb > 2048)) { fprintf(stderr, "%s: -streammem takes megabytes from 50 to 2048, or 0 for the game's own 50\n\n", argv[0]); usage(argv[0], 2); }
         }
         else if (!strcmp(o, "game") && i + 1 < argc) { path = argv[++i]; save_game = 1; }
