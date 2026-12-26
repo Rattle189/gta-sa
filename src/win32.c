@@ -641,7 +641,7 @@ const struct import_def import_defs[] = {
     {K,"GetVersionExA",1,k_GetVersionExA}, {K,"GetCommandLineA",0,k_GetCommandLineA}, {K,"GetFullPathNameA",4,k_GetFullPathNameA},
     {K,"GetSystemInfo",1,k_GetSystemInfo}, {K,"IsProcessorFeaturePresent",1,k_IsProcessorFeaturePresent},
     {K,"LockResource",1,k_LockResource}, {K,"LoadResource",2,k_LoadResource}, {K,"SizeofResource",2,k_SizeofResource}, {K,"FindResourceA",3,NULL},
-    {K,"FindResourceW",3,k_FindResourceW}, {K,"MapViewOfFile",5,NULL}, {K,"CreateFileMappingA",6,NULL}, {K,"UnmapViewOfFile",1,NULL},
+    {K,"FindResourceW",3,k_FindResourceW},
     {K,"ReleaseMutex",1,k_ReleaseMutex}, {K,"CreateMutexA",3,k_CreateMutexA}, {K,"GetCurrentProcessId",0,k_GetCurrentProcessId},
     {K,"GetSystemDirectoryA",2,k_GetSystemDirectoryA}, {K,"GetModuleFileNameA",3,k_GetModuleFileNameA},
     {K,"FreeEnvironmentStringsA",1,k_FreeEnvironmentStrings}, {K,"FreeEnvironmentStringsW",1,k_FreeEnvironmentStrings},
