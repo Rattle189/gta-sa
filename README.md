@@ -207,6 +207,11 @@ settings file is the place to turn effects down.
 A plugin that opens `resources/file` without a folder gets the file from its own folder when the
 game folder has none by that name.
 
+**ImVehFt.** Its `.eml` files list the emergency lights of a vehicle model and expect a model made
+for the mod, with a `light_em` part for each light. With any other model of that id the mod reads a
+null pointer once such a vehicle's siren is on. `gta_sa` leaves those lights out instead (one line in
+the terminal says so); removing the `.eml` of models you have not replaced avoids it altogether.
+
 **Plugins finding each other.** `EnumProcessModules` lists the game and every loaded plugin, which
 is how SilentPatch notices ImVehFt and leaves the licence plates to it.
 
@@ -278,7 +283,8 @@ which other plugins may use too.
 
 **Limits and traffic.** For 1.0 US the loader raises some of the game's fixed limits at start
 (tasks 500 to 2000, events 200 to 800, collision models 10150 to 20000, vehicle structures 50 to
-127) and its streaming memory from 50 to 1024 MiB; `SA_STOCK_LIMITS=1` keeps the originals.
+127, links 70000 to 100000, double links 3200 to 6000, entry info 500 to 2000, objects 350 to 700,
+dummies 2500 to 5000; the last five are the ones Proper Shaders wants a limit adjuster for) and its streaming memory from 50 to 1024 MiB; `SA_STOCK_LIMITS=1` keeps the originals.
 `-streammem MB` picks another streaming size, from 50 to 3840 (the game's comparisons of this counter are made unsigned so that 2048 and more work). The counter adds up file sizes, mostly of textures, which live in graphics memory outside the game's address space. A plugin that sets the same values, or a `memory`
 line in the game's `stream.ini`, still wins. It also makes car models that are already on the road less likely to be picked for the
 next traffic car; `-no-traffic-variety` switches that off.

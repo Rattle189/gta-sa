@@ -209,6 +209,13 @@ static void raise_game_limits(void)
         { 0x55113e, 500, 2000, "tasks" },
         { 0x551176, 200, 800, "events" },
         { 0x551106, 10150, 20000, "collision models" },
+        /* The five pools that graphics mods with longer draw distances fill, and that Proper Shaders asks a limit
+         * adjuster to have raised (it compares these very numbers with the game's own and warns when one is unchanged). */
+        { 0x550f45, 70000, 100000, "links" },
+        { 0x550f81, 3200, 6000, "double links" },
+        { 0x550fb9, 500, 2000, "entry info" },
+        { 0x551096, 350, 700, "objects" },
+        { 0x5510ce, 2500, 5000, "dummies" },
     };
     /* One structure per loaded vehicle model, 50 in the game: "push 50" with a one-byte operand, so 127 is the most it can say. */
     if (image_base == 0x400000 && image_size >= 0x200000 && !getenv("SA_STOCK_LIMITS")) {
