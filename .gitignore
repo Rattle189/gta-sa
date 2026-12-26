@@ -8,3 +8,5 @@
 !/build-static.sh
 !/src/
 !/tools/
+/tools/memhud/build/
+/tools/memhud/memhud.asi
