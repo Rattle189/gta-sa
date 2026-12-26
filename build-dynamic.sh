@@ -19,6 +19,8 @@ libraries (meant for Arch-like systems that ship SDL3).
   --d3dx FILE         pack this d3dx9_43.dll into gta_sa, for mods that bring their own shaders.
                       It must be Wine's free build (for example
                       /usr/lib/wine/i386-windows/d3dx9_43.dll); Microsoft's file is refused.
+                      Wine's d3dcompiler_43.dll and wined3d.dll from the same folder go in
+                      with it, for mods that compile their shaders when the game starts.
                       Without this option a d3dx9_43.dll lying in third_party/dx9 is packed in,
                       and with neither gta_sa looks for the file when a mod needs it.
   --no-bundle-d3dx    pack no d3dx9_43.dll, even when third_party/dx9 has one

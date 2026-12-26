@@ -113,6 +113,7 @@ static uint32_t export_of(struct module *m, const char *name)
 uint32_t module_export(uint32_t base, const char *name) { struct module *m = module_at(base); return m ? export_of(m, name) : 0; }
 
 extern const unsigned char bundle_d3dx[] __attribute__((weak)), bundle_d3dx_end[] __attribute__((weak));
+extern const unsigned char bundle_d3dc[] __attribute__((weak)), bundle_d3dc_end[] __attribute__((weak)), bundle_wined3d[] __attribute__((weak)), bundle_wined3d_end[] __attribute__((weak));
 /* A real d3dx9_NN.dll: beside the mod or the game, one named in SA_D3DX_LIB ("none" for none at all), the copy packed into this
  * program when it was built with one, or the free build that Wine installs. The file is only read. */
 static int find_d3dx(const char *dll, char *path, size_t n)
@@ -122,15 +123,21 @@ static int find_d3dx(const char *dll, char *path, size_t n)
     if (named && !strcmp(named, "none")) return 0;
     if (named && !strncasecmp(dll, "d3dx9_", 6) && !stat(named, &st)) { snprintf(path, n, "%s", named); return 1; }
     if (loader_find_file(dll, path, n)) return 1;
-    if (bundle_d3dx && !strcasecmp(dll, "d3dx9_43.dll")) {      /* the copy packed into this program, handed over as a file */
-        static int fd = -1;
-        if (fd < 0) {
-            size_t len = bundle_d3dx_end - bundle_d3dx, done = 0; ssize_t w;
-            fd = memfd_create("d3dx9_43.dll", MFD_CLOEXEC);
-            while (fd >= 0 && done < len && (w = write(fd, bundle_d3dx + done, len - done)) > 0) done += w;
-            if (fd >= 0 && done < len) { close(fd); fd = -1; }
+    {   /* a copy packed into this program, handed over as a file */
+        static const struct { const char *name; const unsigned char *from, *to; } packed[] = {
+            { "d3dx9_43.dll", bundle_d3dx, bundle_d3dx_end }, { "d3dcompiler_43.dll", bundle_d3dc, bundle_d3dc_end },
+            { "wined3d.dll", bundle_wined3d, bundle_wined3d_end } };
+        static int fds[3] = { -1, -1, -1 };
+        for (int i = 0; i < 3; i++) {
+            if (!packed[i].from || strcasecmp(dll, packed[i].name)) continue;
+            if (fds[i] < 0) {
+                size_t len = packed[i].to - packed[i].from, done = 0; ssize_t w;
+                fds[i] = memfd_create(packed[i].name, MFD_CLOEXEC);
+                while (fds[i] >= 0 && done < len && (w = write(fds[i], packed[i].from + done, len - done)) > 0) done += w;
+                if (fds[i] >= 0 && done < len) { close(fds[i]); fds[i] = -1; }
+            }
+            if (fds[i] >= 0) { snprintf(path, n, "/proc/self/fd/%d", fds[i]); return 1; }
         }
-        if (fd >= 0) { snprintf(path, n, "/proc/self/fd/%d", fd); return 1; }
     }
     snprintf(tries[0], PATH_MAX, "%s/drive_c/windows/syswow64/%s", prefix ? prefix : "", dll);
     snprintf(tries[1], PATH_MAX, "%s/.wine/drive_c/windows/syswow64/%s", home ? home : "", dll);
@@ -167,7 +174,7 @@ static uint32_t resolve(const char *dll, const char *name, struct module *for_wh
     if (!m && (!strncasecmp(dll, "d3dcompiler_", 12) || (!strcasecmp(dll, "wined3d.dll") && for_whom && !strncasecmp(for_whom->name, "d3dcompiler_", 12)))) {
         static int told; char path[PATH_MAX * 2] = "";
         if (find_d3dx(dll, path, sizeof path)) {
-            if (!told++) LOG("%s needs %s: using %s", for_whom ? for_whom->name : "a plugin", dll, path);
+            if (!told++) LOG("%s needs %s: using %s", for_whom ? for_whom->name : "a plugin", dll, !strncmp(path, "/proc/self/fd/", 14) ? "the copy of Wine's free build packed into this program" : path);
             uint32_t base = module_load_file(path, dll);
             m = base ? module_at(base) : NULL;
             if (m && (r = export_of(m, name))) return r;

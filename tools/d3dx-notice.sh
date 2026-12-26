@@ -1,15 +1,17 @@
 #!/bin/sh
-# Writes the notice that goes into gta_sa beside a packed d3dx9_43.dll, after checking that the file is
-# Wine's free build (LGPL) and not Microsoft's, which may not be passed on.
-# Usage: tools/d3dx-notice.sh FILE > notice
+# Writes the notice that goes into gta_sa beside the packed d3dx9_43.dll (and d3dcompiler_43.dll, wined3d.dll),
+# after checking that each file is Wine's free build (LGPL) and not Microsoft's, which may not be passed on.
+# Usage: tools/d3dx-notice.sh FILE... > notice
 set -eu
 f=$1
-[ -r "$f" ] || { echo "d3dx: cannot read $f" >&2; exit 1; }
-if ! head -c 128 "$f" | grep -aq "Wine builtin DLL"; then
-    echo "d3dx: $f is not a library built by Wine, so it is not packed into gta_sa." >&2
-    echo "      (Microsoft's own d3dx9 file may not be redistributed. For your own use, lay it beside the mod instead.)" >&2
-    exit 1
-fi
+for x in "$@"; do
+    [ -r "$x" ] || { echo "d3dx: cannot read $x" >&2; exit 1; }
+    if ! head -c 128 "$x" | grep -aq "Wine builtin DLL"; then
+        echo "d3dx: $x is not a library built by Wine, so it is not packed into gta_sa." >&2
+        echo "      (Microsoft's own file may not be redistributed. For your own use, lay it beside the mod instead.)" >&2
+        exit 1
+    fi
+done
 lic=""
 for c in "$(dirname "$f")/COPYING.LIB" /usr/share/licenses/spdx/LGPL-2.1-or-later.txt /usr/share/licenses/spdx/LGPL-2.1-only.txt \
          /usr/share/licenses/common/LGPL2.1/license.txt /usr/share/common-licenses/LGPL-2.1 /usr/share/licenses/wine/COPYING.LIB; do
@@ -23,15 +25,19 @@ done
 [ -r "$(dirname "$f")/VERSION" ] && ver=$(head -n 1 "$(dirname "$f")/VERSION")
 cat <<NOTE
 
-==== Wine's d3dx9_43.dll, https://www.winehq.org ====
+==== Libraries of the Wine project, https://www.winehq.org ====
 
- This program contains an unmodified copy of d3dx9_43.dll as built by the Wine project
- (version: $ver; sha256 $(sha256sum "$f" | cut -d' ' -f1)).
- Copyright (c) the Wine project authors. It is free software under the GNU Lesser General Public
- License, version 2.1 or later, whose text follows. Its source code is Wine's, in dlls/d3dx9_36 of
- https://gitlab.winehq.org/wine/wine at the tag of that version.
- The copy is a separate library loaded at run time and can be replaced: a d3dx9_43.dll beside the mod
- or the game, or one named in SA_D3DX_LIB, is used instead of the packed one.
+ This program contains unmodified copies of these libraries as built by the Wine project
+ (version: $ver):
+NOTE
+for x in "$@"; do echo "   $(basename "$x")  sha256 $(sha256sum "$x" | cut -d' ' -f1)"; done
+cat <<NOTE
+ Copyright (c) the Wine project authors; wined3d.dll includes vkd3d, also of the Wine project. They
+ are free software under the GNU Lesser General Public License, version 2.1 or later, whose text
+ follows. Their source code is Wine's (dlls/d3dx9_36, dlls/d3dcompiler_43, dlls/wined3d, libs/vkd3d)
+ at https://gitlab.winehq.org/wine/wine, at the tag of that version.
+ The copies are separate libraries loaded at run time and can be replaced: a file of the same name
+ beside the mod or the game (for d3dx9 also one named in SA_D3DX_LIB) is used instead of the packed one.
 
 NOTE
 cat "$lic"

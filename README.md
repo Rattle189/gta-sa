@@ -190,7 +190,10 @@ mods load are read with the system's libpng.
 Wine's build of `d3dx9_43.dll` is free software (LGPL 2.1 or later) and can be packed into `gta_sa`
 so that machines without Wine run such mods too. The build scripts do that when the file lies in
 `third_party/dx9/d3dx9_43.dll`, or when `--d3dx FILE` names one (for example
-`/usr/lib/wine/i386-windows/d3dx9_43.dll`); `--no-bundle-d3dx` leaves it out. Only a file built by
+`/usr/lib/wine/i386-windows/d3dx9_43.dll`); `--no-bundle-d3dx` leaves it out. Wine's `d3dcompiler_43.dll` and `wined3d.dll` from the same folder are packed in with it: mods that
+compile their shaders when the game starts (ImVehFt, for one) need Wine's compiler, which lies in
+those two, and it is looked for in the same places as d3dx9. Wine's renderer in `wined3d.dll` is
+not started; only the compiler is called. Only a file built by
 Wine is accepted: Microsoft's own may not be passed on and is refused. The licence text and the
 Wine version go in with it and `./gta_sa --licenses` prints them. The file is not kept in this
 repository.
@@ -203,6 +206,9 @@ settings file is the place to turn effects down.
 
 A plugin that opens `resources/file` without a folder gets the file from its own folder when the
 game folder has none by that name.
+
+**Plugins finding each other.** `EnumProcessModules` lists the game and every loaded plugin, which
+is how SilentPatch notices ImVehFt and leaves the licence plates to it.
 
 **Plugins that download.** `libcurl.dll` is provided for plugins that fetch a file, such as
 CrashInfo's list of known crashes. The download is made by the system's curl, over http or https

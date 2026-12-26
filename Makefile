@@ -21,6 +21,15 @@ override D3DX =
 endif
 ifneq ($(D3DX),)
 D3DX_OBJ = build/d3dx.o
+# Wine's HLSL compiler from the same folder goes in with it, for mods that compile shaders at start-up.
+D3DC := $(wildcard $(dir $(D3DX))d3dcompiler_43.dll)
+WINED3D := $(wildcard $(dir $(D3DX))wined3d.dll)
+ifneq ($(D3DC),)
+ifneq ($(WINED3D),)
+D3DC_FLAGS = -DD3DC_FILE='"$(D3DC)"' -DWINED3D_FILE='"$(WINED3D)"'
+D3DC_FILES = $(D3DC) $(WINED3D)
+endif
+endif
 endif
 
 all: gta_sa
@@ -39,10 +48,10 @@ build/bundle-$(BUNDLE)-$(if $(D3DX),d,n).stamp:
 build/notices.txt: tools/NOTICES.txt
 	@mkdir -p build
 	cat tools/NOTICES.txt third_party/dxvk-native-3.1.1/usr/include/dxvk/README.md third_party/dxvk-native-3.1.1/usr/include/dxvk/COPYING.MinGW-w64.txt > $@
-build/d3dx.o: src/d3dx.S tools/d3dx-notice.sh $(D3DX)
+build/d3dx.o: src/d3dx.S tools/d3dx-notice.sh $(D3DX) $(D3DC_FILES)
 	@mkdir -p build
-	tools/d3dx-notice.sh "$(D3DX)" > build/d3dx-notice.txt
-	$(CC) -c -DD3DX_FILE='"$(D3DX)"' -o $@ src/d3dx.S
+	tools/d3dx-notice.sh "$(D3DX)" $(D3DC_FILES) > build/d3dx-notice.txt
+	$(CC) -c -DD3DX_FILE='"$(D3DX)"' $(D3DC_FLAGS) -o $@ src/d3dx.S
 build/bundle.o: src/bundle.S build/notices.txt
 	$(CC) -c -o $@ $<
 build/%.o: src/%.c src/loader.h
