@@ -19,6 +19,7 @@ extern const struct import_def ucrt_defs[], net_defs[], gdi_defs[];   /* ucrt.c,
 extern const int ucrt_def_count, net_def_count, gdi_def_count;
 extern const struct import_def steam_defs[]; extern const int steam_def_count;   /* steam.c */
 int steam_bridge_available(void);
+void steam_notice(void);
 void steam_bridge_handle(uint32_t handle);
 extern const struct import_def compat_defs[];  /* compat.c: common extras for plugins */
 extern const int compat_def_count;

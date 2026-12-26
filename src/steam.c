@@ -51,6 +51,22 @@ struct host_callback { int32_t user, callback; uint8_t *param; int32_t size; };
 HOST_FUNCS(X)
 #undef X
 
+/* Said once when the co-op plugin is loaded: whether its settings file asks for Steam, since with it off the plugin
+ * never asks for the library and nothing else would be printed. */
+void steam_notice(void)
+{
+    char path[PATH_MAX * 2]; char line[256]; int in = 0, on = -1;
+    loader_host_path("coop\\coop.ini", path, 0);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        char *p = line; while (*p == ' ' || *p == '\t') p++;
+        if (*p == '[') { in = !strncasecmp(p, "[steam]", 7); continue; }
+        if (in && !strncasecmp(p, "enabled", 7)) { p = strchr(p, '='); if (p) on = atoi(p + 1); }
+    }
+    fclose(f);
+    if (on != 1) LOG("Steam: off in %s ([steam] enabled = %s); set it to 1 for Steam invites as Spacewar", path, on < 0 ? "not set" : "0");
+}
 int steam_bridge_available(void)
 {
     if (tried) return lib != NULL;
