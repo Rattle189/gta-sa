@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #include <libgen.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -67,26 +68,60 @@ void steam_notice(void)
     fclose(f);
     if (on != 1) LOG("Steam: off in %s ([steam] enabled = %s); set it to 1 for Steam invites as Spacewar", path, on < 0 ? "not set" : "0");
 }
-int steam_bridge_available(void)
+/* Is this file a 64-bit x86 Linux library? 0 = yes, otherwise why not. */
+static const char *wrong_kind(const char *path)
 {
-    if (tried) return lib != NULL;
-    tried = 1;
-    char self[PATH_MAX] = "", path[PATH_MAX + 64];
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    unsigned char h[20] = { 0 }; FILE *f = fopen(path, "rb");
+    if (!f) return "it cannot be read";
+    size_t n = fread(h, 1, sizeof h, f); fclose(f);
+    if (n < sizeof h || memcmp(h, "\177ELF", 4)) return h[0] == 'M' && h[1] == 'Z' ? "it is a Windows library" : "it is not a Linux library";
+    if (h[4] != 2) return "it is the 32-bit Linux library (the SDK's linux32 folder); the one in linux64 is needed";
+    if ((h[18] | h[19] << 8) != 62) return "it is built for another kind of processor";
+    return NULL;
+}
+/* The Linux Steam library belongs to the plugin that uses it: it is looked for where the plugin asks for its
+ * steam_api.dll (`asked`, a Windows path, may be NULL), under the name libsteam_api.so. The Windows library lying
+ * there is never loaded. Older places still work: SA_STEAM_LIB, beside the program, third_party/steam. */
+int steam_bridge_available(const char *asked)
+{
+    static char first_place[PATH_MAX * 2];
+    if (lib) return 1;
+    if (tried && !asked) return 0;
+    char self[PATH_MAX] = "", cand[5][PATH_MAX * 2]; int n = 0;
     const char *named = getenv("SA_STEAM_LIB");
-    const char *dir = n > 0 ? dirname(self) : ".";
-    snprintf(path, sizeof path, "%s/libsteam_api.so", dir);                         /* beside the program, or in third_party/steam */
-    if (access(path, R_OK)) snprintf(path, sizeof path, "%s/third_party/steam/libsteam_api.so", dir);
-    if (!named && access(path, R_OK)) return 0;             /* not installed: say nothing, most people do not use it */
-    void *l = dlopen(named ? named : path, RTLD_NOW | RTLD_LOCAL);
-    if (!l) { LOG("Steam: the Linux Steam library did not load (%s)", dlerror()); return 0; }
+    if (named) snprintf(cand[n++], sizeof cand[0], "%s", named);
+    if (asked) {
+        loader_host_path(asked, cand[n], 0);                 /* where the plugin's steam_api.dll is: the Linux library goes beside it */
+        char *leaf = strrchr(cand[n], '/');
+        snprintf(leaf ? leaf + 1 : cand[n], 32, "libsteam_api.so");
+        if (!*first_place) snprintf(first_place, sizeof first_place, "%s", cand[n]);
+        n++;
+    }
+    ssize_t len = readlink("/proc/self/exe", self, sizeof self - 1);
+    const char *dir = len > 0 ? dirname(self) : ".";
+    snprintf(cand[n++], sizeof cand[0], "%s/libsteam_api.so", dir);
+    snprintf(cand[n++], sizeof cand[0], "%s/third_party/steam/libsteam_api.so", dir);
+    static int said; const char *path = NULL;
+    for (int i = 0; i < n && !path; i++) {
+        if (access(cand[i], F_OK)) continue;
+        const char *why = wrong_kind(cand[i]);
+        if (why) { if (!said) LOG("Steam: %s is not used: %s", cand[i], why); continue; }
+        path = cand[i];
+    }
+    if (!path) {
+        if (asked && !said++) LOG("Steam: off, because the Linux Steam library was not found. Put libsteam_api.so (Steamworks SDK, redistributable_bin/linux64) at %s", *first_place ? first_place : cand[0]);
+        tried = 1; return 0;
+    }
+    tried = 1;
+    void *l = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!l) { if (!said++) LOG("Steam: off, %s did not load (%s)", path, dlerror()); return 0; }
     int missing = 0;
 #define X(ret, name, args) if (!(h_##name = (ret (*) args)dlsym(l, "SteamAPI_" #name))) { LOG("Steam: the library has no SteamAPI_" #name); missing++; }
     HOST_FUNCS(X)
 #undef X
-    if (missing) { LOG("Steam: that library is another version than the one this was written for (SDK 1.6x); Steam joining is off"); return 0; }
+    if (missing) { LOG("Steam: %s is another version than the one this was written for (SDK 1.6x); Steam joining is off", path); said++; return 0; }
     lib = l;
-    LOG("Steam: plugins that ask for steam_api.dll get the Linux Steam library (%s)", named ? named : path);
+    LOG("Steam: plugins that ask for steam_api.dll get the Linux Steam library (%s)", path);
     return 1;
 }
 /* Programs look into a library's header through its handle: give the handle a page that reads as an empty library. */

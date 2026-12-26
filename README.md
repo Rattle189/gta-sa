@@ -92,10 +92,19 @@ FreeType, fontconfig, Vulkan and graphics driver (the static script links the re
 
 SA:COOP can host a Steam lobby as Spacewar (app 480) and take invites, and on Windows it uses
 `coop\steam_api.dll` for that. Here the loader answers in that file's place with the Linux library of
-Valve's Steamworks SDK: put `redistributable_bin/linux64/libsteam_api.so` from the SDK beside the
-program (or in `third_party/steam/`), have Steam running, and set `enabled = 1` under `[steam]` in
-`coop.ini`. The library is not in this repository and not packed into `gta_sa`. Invites go through
-Steam's friends window: Steam's overlay is not drawn into the game.
+Valve's Steamworks SDK: put `redistributable_bin/linux64/libsteam_api.so` from the SDK in the mod's
+own folder, beside its `steam_api.dll`, have Steam running, and set `enabled = 1` under `[steam]` in
+`coop.ini`. The Windows `steam_api.dll` lying there is never loaded. Beside the program, in
+`third_party/steam/` and `SA_STEAM_LIB=path` are still looked at too. A library of the wrong kind
+(32-bit, or the Windows one) is refused with a line saying so, and without any library the terminal
+names the place it should go and the game runs on without Steam. The library is not in this
+repository and not packed into `gta_sa`. Invites go through Steam's friends window: Steam's overlay
+is not drawn into the game.
+
+The mod's Discord status works the same way as on Windows: the pipe it opens,
+`\\.\pipe\discord-ipc-N`, is connected to Discord's socket of that name in the user's runtime folder
+(Flatpak and Snap places included). `enabled = 0` under `[discord]` in `coop.ini` keeps it off, and
+without Discord running there is one line in the terminal and nothing else.
 
 ## Watching memory
 

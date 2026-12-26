@@ -14,6 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
@@ -179,13 +183,14 @@ static uint32_t module_handle(const char *name, int loadable)
     char *dot = strrchr(base, '.'); if (dot && !strcasecmp(dot, ".dll")) *dot = 0;
     /* steam_api.dll is asked for by its whole path in a plugin's folder; it exists only when the Linux Steam library does */
     const char *leaf = strrchr(name, '\\'); if (!leaf) leaf = strrchr(name, '/');
-    if (leaf && !strcasecmp(leaf + 1, "steam_api.dll") && steam_bridge_available()) {
+    if (leaf && !strcasecmp(leaf + 1, "steam_api.dll")) {
+        if (!steam_bridge_available(name)) return 0;
         steam_bridge_handle(0x7f000000u + (STEAM_MOD << 16));
         return 0x7f000000u + (STEAM_MOD << 16);
     }
     for (int i = 0; i < NMOD - (loadable ? 2 : 0); i++)
         if (!strcasecmp(base, modules[i])) {
-            if (i == STEAM_MOD) { if (!steam_bridge_available()) return 0; steam_bridge_handle(0x7f000000u + (i << 16)); }
+            if (i == STEAM_MOD) { if (!steam_bridge_available(NULL)) return 0; steam_bridge_handle(0x7f000000u + (i << 16)); }
             return 0x7f000000u + (i << 16);
         }
     return 0;
@@ -209,7 +214,9 @@ FN(k_LoadLibraryA)
 {
     uint32_t h = module_handle(P(a[0]), 1);
     const char *how = "provided by the loader";
-    if (!h && (h = module_load(P(a[0])))) how = "loaded from disk";
+    const char *nm = P(a[0]); size_t nl = strlen(nm);
+    int steam = nl >= 13 && !strcasecmp(nm + nl - 13, "steam_api.dll");   /* the Windows Steam library cannot work here: never load it */
+    if (!h && !steam && (h = module_load(P(a[0])))) how = "loaded from disk";
     LOG("LoadLibraryA(\"%s\") -> %s", (char *)P(a[0]), h ? how : "not available");
     if (!h) set_err(126);
     return h;
@@ -421,8 +428,43 @@ FN(w_timePeriod) { return 0; }
 FN(w_timeGetDevCaps) { uint32_t *c = P(a[0]); c[0] = 1; c[1] = 1000000; return 0; }
 
 /* ---- files ------------------------------------------------------------ */
+/* Discord's local pipe: a program shows its status in Discord by talking to \\.\pipe\discord-ipc-N. On Linux
+ * Discord listens on a socket of the same name in the user's runtime folder (in a subfolder for Flatpak and Snap). */
+static int discord_connect(const char *win)
+{
+    static const char *const sub[] = { "", "app/com.discordapp.Discord/", "snap.discord/", "app/dev.vencord.Vesktop/", ".flatpak/dev.vencord.Vesktop/xdg-run/" };
+    const char *run = getenv("XDG_RUNTIME_DIR"), *leaf = strrchr(win, '\\') + 1;
+    static int said;
+    for (size_t i = 0; run && i < sizeof sub / sizeof *sub; i++) {
+        struct sockaddr_un sa = { .sun_family = AF_UNIX };
+        if (snprintf(sa.sun_path, sizeof sa.sun_path, "%s/%s%s", run, sub[i], leaf) >= (int)sizeof sa.sun_path) continue;
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) break;
+        if (!connect(fd, (struct sockaddr *)&sa, sizeof sa)) { LOG("Discord: a plugin's status display is connected to %s", sa.sun_path); said = 0; return fd; }
+        close(fd);
+    }
+    if (!said++) LOG("Discord: not running, so a plugin's status display stays off");
+    return -1;
+}
+FN(k_PeekNamedPipe)                          /* how much can be read without waiting; fails once the other side is gone */
+{
+    struct handle *h = get_handle(a[0], H_FILE); int avail = 0;
+    if (!h) { set_err(6); return 0; }
+    struct pollfd p = { .fd = h->fd, .events = POLLIN };
+    if (poll(&p, 1, 0) < 0 || ioctl(h->fd, FIONREAD, &avail) < 0 || ((p.revents & (POLLHUP | POLLERR)) && !avail)) { set_err(109); return 0; }
+    if (a[1] && a[2] && avail) { ssize_t n = recv(h->fd, P(a[1]), a[2] < (uint32_t)avail ? a[2] : (uint32_t)avail, MSG_PEEK); if (a[3]) *(uint32_t *)P(a[3]) = n > 0 ? n : 0; }
+    else if (a[3]) *(uint32_t *)P(a[3]) = 0;
+    if (a[4]) *(uint32_t *)P(a[4]) = avail;
+    if (a[5]) *(uint32_t *)P(a[5]) = 0;
+    return 1;
+}
 FN(k_CreateFileA) {
     char path[PATH_MAX * 2];
+    if (!strncasecmp(P(a[0]), "\\\\.\\pipe\\discord-ipc-", 21)) {
+        int fd = discord_connect(P(a[0]));
+        if (fd < 0) { set_err(2); return INVALID; }
+        return new_handle(H_FILE, fd, NULL);
+    }
     host_path_ex(P(a[0]), path, (a[1] & 0x40000000u) != 0);
     int wr = (a[1] & 0x40000000u) != 0, fl = wr ? ((a[1] & 0x80000000u) ? O_RDWR : O_WRONLY) : O_RDONLY;
     if (wr && !writable(path)) {
@@ -533,7 +575,7 @@ FN(k_GetFileSize) { struct handle *h = get_handle(a[0], H_FILE); struct stat st;
 FN(k_GetFileAttributesA) { char path[PATH_MAX * 2]; struct stat st; host_path(P(a[0]), path);
                            if (stat(path, &st)) {
                                const char *n = P(a[0]); size_t len = strlen(n);     /* the Steam library a plugin looks for in its folder is ours */
-                               if (len >= 13 && !strcasecmp(n + len - 13, "steam_api.dll") && steam_bridge_available()) return 0x80;
+                               if (len >= 13 && !strcasecmp(n + len - 13, "steam_api.dll") && steam_bridge_available(n)) return 0x80;
                                set_err(2); return INVALID; }
                            return S_ISDIR(st.st_mode) ? 0x10 : 0x80; }
 FN(k_GetCurrentDirectoryA) {                 /* report the current directory as a Windows path */
@@ -643,7 +685,7 @@ const struct import_def import_defs[] = {
     {K,"GetSystemInfo",1,k_GetSystemInfo}, {K,"IsProcessorFeaturePresent",1,k_IsProcessorFeaturePresent},
     {K,"LockResource",1,k_LockResource}, {K,"LoadResource",2,k_LoadResource}, {K,"SizeofResource",2,k_SizeofResource}, {K,"FindResourceA",3,NULL},
     {K,"FindResourceW",3,k_FindResourceW},
-    {K,"ReleaseMutex",1,k_ReleaseMutex}, {K,"CreateMutexA",3,k_CreateMutexA}, {K,"GetCurrentProcessId",0,k_GetCurrentProcessId},
+    {K,"ReleaseMutex",1,k_ReleaseMutex}, {K,"CreateMutexA",3,k_CreateMutexA}, {K,"GetCurrentProcessId",0,k_GetCurrentProcessId}, {K,"PeekNamedPipe",6,k_PeekNamedPipe},
     {K,"GetSystemDirectoryA",2,k_GetSystemDirectoryA}, {K,"GetModuleFileNameA",3,k_GetModuleFileNameA},
     {K,"FreeEnvironmentStringsA",1,k_FreeEnvironmentStrings}, {K,"FreeEnvironmentStringsW",1,k_FreeEnvironmentStrings},
     {K,"GetEnvironmentStringsW",0,k_GetEnvironmentStringsW}, {K,"GetEnvironmentStrings",0,k_GetEnvironmentStrings},

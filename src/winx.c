@@ -830,7 +830,7 @@ const struct import_def extra_defs[] = {
     {K,"CreateHardLinkW",3,k_declined}, {K,"CreateSymbolicLinkW",3,k_declined}, {K,"DeviceIoControl",8,k_declined}, {K,"SetFileInformationByHandle",4,k_declined},
     {"bcrypt.dll","BCryptOpenAlgorithmProvider",4,b_fail}, {"bcrypt.dll","BCryptCloseAlgorithmProvider",2,zero}, {"bcrypt.dll","BCryptCreateHash",7,b_fail}, {"bcrypt.dll","BCryptDestroyHash",1,zero},
     {"bcrypt.dll","BCryptFinishHash",4,b_fail}, {"bcrypt.dll","BCryptGetProperty",6,b_fail}, {"bcrypt.dll","BCryptHashData",4,b_fail},
-    {K,"GetExitCodeProcess",2,k_GetExitCodeProcess}, {K,"QueryFullProcessImageNameW",4,k_declined}, {K,"PeekNamedPipe",6,k_declined},
+    {K,"GetExitCodeProcess",2,k_GetExitCodeProcess}, {K,"QueryFullProcessImageNameW",4,k_declined},
     {K,"CreateJobObjectW",2,k_declined}, {K,"AssignProcessToJobObject",2,k_declined}, {K,"SetInformationJobObject",4,k_declined},
     {U,"CallWindowProcW",5,u_CallWindowProcW}, {U,"ChangeWindowMessageFilterEx",4,one}, {U,"CharLowerBuffW",2,u_CharLowerBuffW},
     {U,"CharUpperW",1,u_CharUpperW}, {U,"IsCharAlphaW",1,u_IsCharAlphaW}, {U,"GetSystemMetrics",1,u_GetSystemMetrics},
