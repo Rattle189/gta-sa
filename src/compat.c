@@ -369,6 +369,7 @@ SFN(c_SystemTimeToTzSpecificLocalTime)                        /* (time zone or N
     return 1;
 }
 /* ---- things that have no meaning here and say so in the documented way ---- */
+SFN(c_ShellExecuteW) { (void)a; LOG("a plugin asked the desktop to open something; not done"); return 2; }
 SFN(c_ShellExecuteA)                                          /* open a file or web page with the desktop: not done, the caller is told "not found" */
 {
     LOG("a plugin wanted the desktop to open \"%s\"; that is not done", a[2] ? (char *)P(a[2]) : "");
@@ -400,6 +401,8 @@ const struct import_def compat_defs[] = {
     {K,"MulDiv",3,c_MulDiv}, {K,"Beep",2,c_one}, {K,"DebugBreak",0,c_DebugBreak}, {K,"SetThreadDescription",2,c_zero}, {K,"GetCurrentPackageId",2,c_GetCurrentPackageId},
     {K,"CompareStringW",6,c_CompareStringW}, {K,"CompareStringEx",9,c_CompareStringEx}, {K,"GetTimeFormatW",6,c_GetTimeFormatW}, {K,"GetDateFormatW",6,c_GetDateFormatW},
     {K,"SystemTimeToTzSpecificLocalTime",3,c_SystemTimeToTzSpecificLocalTime},
+    {"SHELL32.dll","ShellExecuteW",6,c_ShellExecuteW}, {"USER32.dll","IsWindowUnicode",1,c_zero},
+    {"IMM32.dll","ImmGetContext",1,c_zero}, {"IMM32.dll","ImmReleaseContext",2,c_one}, {"IMM32.dll","ImmSetCompositionWindow",2,c_zero}, {"IMM32.dll","ImmSetCandidateWindow",2,c_zero},
     {"SHELL32.dll","ShellExecuteA",6,c_ShellExecuteA}, {"COMCTL32.dll","#17",0,c_zero}, {"COMCTL32.dll","InitCommonControls",0,c_zero},
     {"USER32.dll","EndDialog",2,c_one}, {"USER32.dll","GetDlgItem",2,c_zero},
     {K,"WerRegisterRuntimeExceptionModule",2,c_zero}, {"USER32.dll","GetLastActivePopup",1,c_GetLastActivePopup},

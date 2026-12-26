@@ -921,7 +921,7 @@ const struct import_def extra_defs[] = {
     {"bcrypt.dll","BCryptFinishHash",4,b_fail}, {"bcrypt.dll","BCryptGetProperty",6,b_fail}, {"bcrypt.dll","BCryptHashData",4,b_fail},
     {K,"GetExitCodeProcess",2,k_GetExitCodeProcess}, {K,"QueryFullProcessImageNameW",4,k_declined},
     {K,"CreateJobObjectW",2,k_declined}, {K,"AssignProcessToJobObject",2,k_declined}, {K,"SetInformationJobObject",4,k_declined},
-    {U,"CallWindowProcW",5,u_CallWindowProcW}, {U,"ChangeWindowMessageFilterEx",4,one}, {U,"CharLowerBuffW",2,u_CharLowerBuffW},
+    {U,"CallWindowProcW",5,u_CallWindowProcW}, {U,"CallWindowProcA",5,u_CallWindowProcW}, {U,"ChangeWindowMessageFilterEx",4,one}, {U,"CharLowerBuffW",2,u_CharLowerBuffW},
     {U,"CharUpperW",1,u_CharUpperW}, {U,"IsCharAlphaW",1,u_IsCharAlphaW}, {U,"GetSystemMetrics",1,u_GetSystemMetrics},
     {U,"GetAsyncKeyState",1,u_GetKeyState}, {U,"GetCursorPos",1,u_GetCursorPos}, {U,"ScreenToClient",2,one},
     {U,"GetForegroundWindow",0,u_GetForegroundWindow}, {U,"PeekMessageW",5,u_PeekMessageA}, {U,"MapVirtualKeyW",2,u_MapVirtualKeyA},

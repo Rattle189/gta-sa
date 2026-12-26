@@ -4,6 +4,8 @@
 #include "loader.h"
 #include <errno.h>
 #include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -96,9 +98,10 @@ FN(k_WaitForSingleObject)
     return r;
 }
 
+static __thread struct sobj *this_thread;    /* the thread object of a thread made by CreateThread */
 static void thread_body(void *arg)
 {
-    struct sobj *o = arg;
+    struct sobj *o = arg; this_thread = o;
     pthread_mutex_lock(&lock);
     while (o->suspended > 0) pthread_cond_wait(&cond, &lock);
     pthread_mutex_unlock(&lock);
@@ -136,6 +139,32 @@ FN(k_ResumeThread)
     pthread_mutex_unlock(&lock);
     return prev;
 }
+FN(k_GetExitCodeThread)
+{
+    struct handle *h = get_handle(a[0], H_SYNC); struct sobj *o = h ? h->obj : NULL;
+    if (a[0] == 0xfffffffe) { *(uint32_t *)P(a[1]) = 259; return 1; }          /* the calling thread itself: still running */
+    if (!o || o->kind != S_THREAD) { set_err(6); return 0; }
+    *(uint32_t *)P(a[1]) = o->signaled ? o->exit_code : 259;                    /* STILL_ACTIVE */
+    return 1;
+}
+FN(k_GetThreadId) { return a[0] == 0xfffffffe ? teb()[9] : get_handle(a[0], H_SYNC) ? a[0] : 0; }   /* a thread's handle doubles as its id */
+/* ExitThread: the thread ends here, without returning into the code that called. Only this thread is ended (the
+ * exit system call, not exit()), and nothing is unwound: the frames below are the game's. */
+FN(k_ExitThread)
+{
+    struct sobj *o = this_thread;
+    if (!o) { LOG("ExitThread(%u) on the main thread: the program ends", a[0]); _exit((int)a[0]); }
+    pthread_mutex_lock(&lock);
+    o->exit_code = a[0]; o->signaled = 1; pthread_cond_broadcast(&cond);
+    pthread_mutex_unlock(&lock);
+    syscall(SYS_exit, 0);
+    return 0;
+}
+FN(k_FreeLibraryAndExitThread) { uint32_t code[1] = { a[1] }; return k_ExitThread(code); }
+/* NtGetNextThread(process, thread, access, attributes, flags, out): hooking libraries walk the threads with it to
+ * pause them while they patch code. "No more entries" at once: nothing gets paused, as with the other ways to list
+ * threads here. */
+FN(k_NtGetNextThread) { (void)a; return 0x8000001Au; }
 FN(k_SuspendThread) { LOG("SuspendThread(%#x) on a running thread is not supported yet", a[0]); return INVALID; }
 FN(k_TerminateThread) { LOG("TerminateThread(%#x) is not supported yet", a[0]); return 0; }
 FN(k_SetThreadPriority) { return 1; }

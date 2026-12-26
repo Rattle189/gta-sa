@@ -757,7 +757,7 @@ FN(u_wsprintfA) {                            /* cdecl; supports the common conve
 /* handlers defined in sync.c, user.c and dx.c */
 #define EXT(n) uint64_t n(uint32_t *a);
 EXT(k_FindResourceW) EXT(k_LoadResource) EXT(k_SizeofResource) EXT(k_LockResource) EXT(k_CreateEventA) EXT(k_CreateSemaphoreA) EXT(k_ReleaseSemaphore) EXT(k_CreateMutexA) EXT(k_ReleaseMutex)
-EXT(k_ResetEvent) EXT(k_WaitForSingleObject) EXT(k_CreateThread) EXT(k_ResumeThread) EXT(k_SuspendThread) EXT(k_SetThreadPriority)
+EXT(k_ResetEvent) EXT(k_WaitForSingleObject) EXT(k_CreateThread) EXT(k_ResumeThread) EXT(k_SuspendThread) EXT(k_GetExitCodeThread) EXT(k_GetThreadId) EXT(k_ExitThread) EXT(k_FreeLibraryAndExitThread) EXT(k_NtGetNextThread) EXT(k_SetThreadPriority)
 EXT(k_GetThreadPriority) EXT(k_TerminateThread)
 EXT(u_SystemParametersInfoA) EXT(u_GetKeyboardLayout) EXT(u_RegisterClassA) EXT(u_CreateWindowExA) EXT(u_DefWindowProcA)
 EXT(u_True) EXT(u_Zero1) EXT(u_Zero0) EXT(u_Zero2) EXT(u_Zero4) EXT(u_GetRect) EXT(u_AdjustRect) EXT(u_SetWindowPos) EXT(u_GetWindowLongA)
@@ -790,6 +790,8 @@ const struct import_def import_defs[] = {
     {K,"lstrcpyA",2,k_lstrcpyA}, {K,"lstrcatA",2,k_lstrcatA}, {K,"lstrlenA",1,k_lstrlenA}, {K,"lstrcmpiA",2,k_lstrcmpiA},
     {K,"InitializeCriticalSection",1,k_InitializeCriticalSection}, {K,"DeleteCriticalSection",1,k_DeleteCriticalSection},
     {K,"EnterCriticalSection",1,k_EnterCriticalSection}, {K,"LeaveCriticalSection",1,k_LeaveCriticalSection},
+    {K,"GetExitCodeThread",2,k_GetExitCodeThread}, {K,"GetThreadId",1,k_GetThreadId}, {K,"ExitThread",1,k_ExitThread},
+    {K,"FreeLibraryAndExitThread",2,k_FreeLibraryAndExitThread}, {"ntdll.dll","NtGetNextThread",6,k_NtGetNextThread},
     {K,"SuspendThread",1,k_SuspendThread}, {K,"TerminateThread",2,k_TerminateThread}, {K,"MultiByteToWideChar",6,k_MultiByteToWideChar},
     {K,"WideCharToMultiByte",8,k_WideCharToMultiByte}, {K,"DeleteFileA",1,k_DeleteFileA}, {K,"FindClose",1,k_FindClose},
     {K,"FindNextFileA",2,k_FindNextFileA}, {K,"FindFirstFileA",2,k_FindFirstFileA}, {K,"GetFileAttributesA",1,k_GetFileAttributesA},
