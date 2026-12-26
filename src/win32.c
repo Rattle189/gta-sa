@@ -98,6 +98,7 @@ static void host_path_ex(const char *win, char *out, int for_write)
 {
     const char *root = game_dir;
     init_dirs();
+    if (!strcasecmp(win, "NUL") || !strcasecmp(win, "NUL:")) { strcpy(out, "/dev/null"); return; }   /* the Windows null device: reads as empty, swallows writes */
     if (!strncmp(win, "\\\\?\\", 4) && win[4] && win[5] == ':') win += 4;       /* \\?\C:\... is an ordinary path written the long way */
     if (win[0] == '\\' && win[1] == '\\') { strcpy(out, "/nonexistent/windows-device"); return; }   /* pipes, devices, network shares */
     if (!strncasecmp(win, VUSER, strlen(VUSER))) { strcpy(out, user_dir); win += strlen(VUSER); root = user_dir; }
