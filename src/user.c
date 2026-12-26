@@ -128,6 +128,22 @@ void user_mouse_state(int32_t *out3, uint8_t *buttons8)
     memcpy(buttons8, mouse_buttons, 8);
 }
 
+/* Debugging aid for the radio equaliser, SA_EQLOG=1 on the 1.0 US game: print the radio manager's bass state whenever
+ * it changes (which station and bass mode it wants and has, its state, the menu's Radio EQ switch). */
+static void radio_trace(void)
+{
+    static int on = -1; static uint32_t last[12];
+    if (on < 0) on = getenv("SA_EQLOG") && image_base == 0x400000 && image_size >= 0x800000;
+    if (!on) return;
+    const uint8_t *m = P(0x8cb6f8), *hw = P(0xb5f8b8), *f = P(0xb7cb48), *menu = P(0xba6799);
+    uint32_t st, hb; memcpy(&st, m + 0x68, 4); memcpy(&hb, hw + 0xd90, 4);
+    uint32_t now[12] = { m[0], m[1], m[3], m[4], st, m[0xad], m[0xae], m[0xe9], m[0xea], hb, (uint32_t)(f[0] | f[1] << 4), menu[0] };
+    if (!memcmp(now, last, sizeof now)) return;
+    memcpy(last, now, sizeof now);
+    LOG("radio: active %u flags %u/%u, bass option %u (menu switch %u), state %u, wants station %u bass %u, has station %u bass %u, sound layer bass %u, frontend %02x",
+        now[0], now[1], now[2], now[3], now[11], now[4], now[5], now[6], now[7], now[8], now[9], now[10]);
+}
+
 /* Test aid: SA_AUTOKEYS="5000:28,5500:13:2000" presses virtual key 0x28 five seconds after the
  * first message poll, then 0x13 (decimal key numbers, milliseconds). */
 static void scripted_keys(void)
@@ -153,6 +169,7 @@ static void pump_sdl(void)
 {
     SDL_Event e;
     scripted_keys();
+    radio_trace();
     while (SDL_PollEvent(&e)) {
         uint32_t h;
         switch (e.type) {
