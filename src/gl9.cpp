@@ -58,7 +58,8 @@
     X(TexParameteriv, TEXPARAMETERIV) X(TexSubImage2D, TEXSUBIMAGE2D) X(Uniform1f, UNIFORM1F) X(Uniform1i, UNIFORM1I) \
     X(Uniform3fv, UNIFORM3FV) X(Uniform4f, UNIFORM4F) X(Uniform4fv, UNIFORM4FV) X(UniformMatrix4fv, UNIFORMMATRIX4FV) \
     X(UseProgram, USEPROGRAM) X(VertexAttrib4f, VERTEXATTRIB4F) X(VertexAttribPointer, VERTEXATTRIBPOINTER) X(Viewport, VIEWPORT) \
-    X(GetFloatv, GETFLOATV) X(BindAttribLocation, BINDATTRIBLOCATION) X(ReadBuffer, READBUFFER) X(DrawBuffer, DRAWBUFFER) X(Finish, FINISH)
+    X(GetFloatv, GETFLOATV) X(BindAttribLocation, BINDATTRIBLOCATION) X(ReadBuffer, READBUFFER) X(DrawBuffer, DRAWBUFFER) X(Finish, FINISH) \
+    X(GetIntegerv, GETINTEGERV) X(RenderbufferStorageMultisample, RENDERBUFFERSTORAGEMULTISAMPLE)
 #define X(name, upper) static PFNGL##upper##PROC gl##name;
 GL_FUNCS(X)
 #undef X
@@ -634,6 +635,10 @@ struct Device : StubIDirect3DDevice9 {
     void make_targets();
     void defaults();
     void bind_fb();
+    /* Anti-aliasing: with it on, drawing to the back buffer goes to a multisampled copy, which is resolved into the
+     * back buffer's texture whenever that is read, shown or drawn to by other means. */
+    int msaa = 0; GLuint ms_fbo = 0, ms_color = 0, ms_depth = 0; bool ms_newer = false, tex_newer = false;
+    void ms_resolve(); void ms_refill(); void make_ms();
     bool prepare_draw(const Layout &l, const Stream *streams, GLuint override_vb, UINT override_stride);
     void apply_states(bool rhw);
     const Layout &layout() { if (s.decl) return s.decl->l; if (fvf_layout_for != s.fvf) { fvf_layout = layout_from_fvf(s.fvf); fvf_layout_for = s.fvf; } return fvf_layout; }
@@ -848,6 +853,53 @@ void Device::make_targets()
     rt = backbuffer; rt->AddRef();
     ds = autodepth; if (ds) ds->AddRef();
     fb_dirty = true;
+    make_ms();
+}
+void Device::make_ms()
+{
+    if (ms_color) { glDeleteRenderbuffers(1, &ms_color); ms_color = 0; }
+    if (ms_depth) { glDeleteRenderbuffers(1, &ms_depth); ms_depth = 0; }
+    ms_newer = tex_newer = false;
+    GLint most = 0; glGetIntegerv(GL_MAX_SAMPLES, &most);
+    const char *env = getenv("SA_GL_MSAA");                 /* SA_GL_MSAA=N: N samples whatever the game asks; 0 = never */
+    msaa = env ? atoi(env) : (int)pp.MultiSampleType;
+    if (msaa > most) msaa = most;
+    if (msaa < 2) { msaa = 0; return; }
+    if (!ms_fbo) glGenFramebuffers(1, &ms_fbo);
+    glGenRenderbuffers(1, &ms_color); glBindRenderbuffer(GL_RENDERBUFFER, ms_color);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, msaa, GL_RGBA8, backbuffer->w, backbuffer->h);
+    glGenRenderbuffers(1, &ms_depth); glBindRenderbuffer(GL_RENDERBUFFER, ms_depth);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, msaa, GL_DEPTH24_STENCIL8, backbuffer->w, backbuffer->h);
+    glBindFramebuffer(GL_FRAMEBUFFER, ms_fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, ms_color);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, ms_depth);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { LOG("OpenGL renderer: anti-aliasing with %d samples is not possible here; drawing without", msaa); msaa = 0; }
+    else { glEnable(GL_MULTISAMPLE); LOG("OpenGL renderer: anti-aliasing with %d samples", msaa); }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0); c.valid = false;
+}
+/* Bring the back buffer's texture up to date with what was drawn into the multisampled copy. */
+void Device::ms_resolve()
+{
+    if (!msaa || !ms_newer) return;
+    ms_newer = false;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, ms_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo2);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, backbuffer->tex, 0);
+    glDisable(GL_SCISSOR_TEST); glColorMask(1, 1, 1, 1);
+    glBlitFramebuffer(0, 0, backbuffer->w, backbuffer->h, 0, 0, backbuffer->w, backbuffer->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0); c.valid = false; fb_dirty = true;
+}
+/* The other way round, after something wrote to the texture directly. */
+void Device::ms_refill()
+{
+    if (!msaa || !tex_newer) return;
+    tex_newer = false;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo2);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, backbuffer->tex, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ms_fbo);
+    glDisable(GL_SCISSOR_TEST); glColorMask(1, 1, 1, 1);
+    glBlitFramebuffer(0, 0, backbuffer->w, backbuffer->h, 0, 0, backbuffer->w, backbuffer->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0); c.valid = false; fb_dirty = true;
 }
 bool Device::init(SDL_Window *w, D3DPRESENT_PARAMETERS *p)
 {
@@ -890,6 +942,12 @@ HRESULT Device::Reset(D3DPRESENT_PARAMETERS *p)
 }
 void Device::bind_fb()
 {
+    if (msaa && rt == backbuffer && ds == autodepth && autodepth) {      /* the usual case: scene and interface drawn to the back buffer */
+        ms_refill();
+        glBindFramebuffer(GL_FRAMEBUFFER, ms_fbo); fb_dirty = false; ms_newer = true;
+        return;
+    }
+    if (msaa) { ms_resolve(); if (rt == backbuffer) tex_newer = true; }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     if (!fb_dirty) return;
     fb_dirty = false;
@@ -900,6 +958,7 @@ void Device::bind_fb()
 void gl9_read_target(Surface *sf, void *dst)
 {
     Device *d = the_device; Format f; format_of(sf->fmt, &f);
+    if (sf == d->backbuffer) d->ms_resolve();
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d->fbo2);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sf->gl_texture(), sf->gl_level());
     glReadPixels(0, 0, sf->w, sf->h, f.format == GL_RGB ? GL_RGB : GL_BGRA, f.type, dst);
@@ -910,6 +969,7 @@ HRESULT Device::GetRenderTargetData(IDirect3DSurface9 *src_, IDirect3DSurface9 *
     Surface *src = (Surface *)src_, *dst = (Surface *)dst_; Format f;
     if (!src || !dst || src->kind == Surface::DEPTH || !format_of(dst->fmt, &f) || f.block || dst->w != src->w || dst->h != src->h) return D3DERR_INVALIDCALL;
     if (dst->mem.empty()) dst->mem.resize(level_size(f, dst->w, dst->h));
+    if (src == backbuffer) ms_resolve();
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo2);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src->gl_texture(), src->gl_level());
     glReadPixels(0, 0, src->w, src->h, f.format == GL_RGB ? GL_RGB : GL_BGRA, f.type, dst->mem.data());
@@ -922,6 +982,7 @@ HRESULT Device::StretchRect(IDirect3DSurface9 *src_, const RECT *sr, IDirect3DSu
     Surface *src = (Surface *)src_, *dst = (Surface *)dst_;
     if (!src || !dst || src->kind == Surface::DEPTH || dst->kind == Surface::DEPTH || src->kind == Surface::MEMORY || dst->kind == Surface::MEMORY) return gl9_todo("Device::StretchRect between these surface kinds", D3D_OK);
     RECT a = sr ? *sr : RECT{ 0, 0, (LONG)src->w, (LONG)src->h }, b = dr ? *dr : RECT{ 0, 0, (LONG)dst->w, (LONG)dst->h };
+    if (msaa && (src == backbuffer || dst == backbuffer)) { ms_resolve(); if (dst == backbuffer) tex_newer = true; }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo2);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src->gl_texture(), src->gl_level());
     static GLuint fbo3; if (!fbo3) glGenFramebuffers(1, &fbo3);
@@ -936,6 +997,7 @@ HRESULT Device::ColorFill(IDirect3DSurface9 *surface, const RECT *rc, D3DCOLOR c
 {
     Surface *t = (Surface *)surface;
     if (!t || t->kind == Surface::DEPTH || t->kind == Surface::MEMORY) return gl9_todo("Device::ColorFill on this surface kind", D3D_OK);
+    if (msaa && t == backbuffer) { ms_resolve(); tex_newer = true; }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo2);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->gl_texture(), t->gl_level());
     if (rc) { glEnable(GL_SCISSOR_TEST); glScissor(rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top); } else glDisable(GL_SCISSOR_TEST);
@@ -965,6 +1027,7 @@ HRESULT Device::Present(const RECT *, const RECT *, HWND, const RGNDATA *)
 {
     int ww = pp.BackBufferWidth, wh = pp.BackBufferHeight;
     SDL_GetWindowSizeInPixels(window, &ww, &wh);
+    ms_resolve();
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo2);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, backbuffer->tex, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
@@ -1278,7 +1341,7 @@ struct Direct3D : StubIDirect3D9 {
         if ((usage & D3DUSAGE_RENDERTARGET) && (g.block || g.swizzle)) return D3DERR_NOTAVAILABLE;
         return D3D_OK;
     }
-    HRESULT CheckDeviceMultiSampleType(UINT, D3DDEVTYPE, D3DFORMAT, WINBOOL, D3DMULTISAMPLE_TYPE t, DWORD *q) override { if (q) *q = 1; return t == D3DMULTISAMPLE_NONE ? D3D_OK : D3DERR_NOTAVAILABLE; }
+    HRESULT CheckDeviceMultiSampleType(UINT, D3DDEVTYPE, D3DFORMAT, WINBOOL, D3DMULTISAMPLE_TYPE t, DWORD *q) override { if (q) *q = 1; return t == D3DMULTISAMPLE_NONE || t == D3DMULTISAMPLE_2_SAMPLES || t == D3DMULTISAMPLE_4_SAMPLES || t == D3DMULTISAMPLE_8_SAMPLES ? D3D_OK : D3DERR_NOTAVAILABLE;   /* clamped to what the card has when the device is made */ }
     HRESULT CheckDepthStencilMatch(UINT, D3DDEVTYPE, D3DFORMAT, D3DFORMAT, D3DFORMAT d) override { return depth_format(d) ? D3D_OK : D3DERR_NOTAVAILABLE; }
     HRESULT CheckDeviceFormatConversion(UINT, D3DDEVTYPE, D3DFORMAT, D3DFORMAT) override { return D3D_OK; }
     HRESULT GetDeviceCaps(UINT, D3DDEVTYPE, D3DCAPS9 *c) override

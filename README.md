@@ -180,6 +180,9 @@ are translated to GLSL by `src/gl9_shader.h`, so the game skins its people on th
 does with DXVK. `SA_GL_NOSHADERS=1` reports "no shaders" to the game instead, which makes it fall back
 to the fixed pipeline; `SA_GL_SHADERLOG=1` prints each translated program.
 
+Anti-aliasing: the renderer offers 2, 4 and 8 samples to the game, so the game's own anti-aliasing setting
+applies. `SA_GL_MSAA=4` forces a sample count whatever the game asks, and `SA_GL_MSAA=0` turns it off.
+
 ## Frame rate cap
 
 `-fps N` holds the game to N frames per second with evenly spaced frames, on either renderer. San
