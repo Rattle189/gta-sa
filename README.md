@@ -167,6 +167,46 @@ to the fixed pipeline; `SA_GL_SHADERLOG=1` prints each translated program.
 Andreas's physics misbehave at high frame rates (swimming, jumping, car handling), so `-fps 60` is a
 sensible habit. `DXVK_FRAME_RATE` is not reliable here.
 
+## Windows players (a rescue attempt)
+
+There is no Windows build of this loader and none is planned: Windows already runs `gta_sa.exe`, and
+that turns out to be the problem. This section is for people whose co-op partners are on Windows,
+and for those partners. Read it as first aid, not as a cure.
+
+What we have seen: plain SA:COOP works between Windows and Linux players, as long as everyone has
+the same `main.scm`. A heavy mod set on top of it (a large overhaul plus SA:COOP) ran with four
+players under this loader, while the same files on Windows 10 and 11 crashed during loading or a few
+seconds after spawning.
+
+The likely reason, not proven: the 1.0 US exe is not large-address-aware, so Windows gives it 2 GiB
+of address space, and Direct3D and the graphics driver's share come out of the same 2 GiB. Under
+this loader the game gets almost 4 GiB, and DXVK and the driver live outside it. The other candidate
+is one of the game's fixed limits, some of which this loader raises (see "Limits and traffic") and
+Windows, naturally, does not.
+
+Things to try on Windows, none of them tested by us:
+
+- Set the large-address-aware flag on a **copy** of the exe (keep the original). Either
+  `editbin /LARGEADDRESSAWARE gta_sa.exe` from the Visual Studio tools, or NTCore's 4GB Patch. On
+  64-bit Windows the game then gets up to 4 GiB. `dumpbin /headers gta_sa.exe` says
+  "Application can handle large (>2GB) addresses" when the flag is set.
+- Take out the heaviest mods first: high-resolution texture packs, high-poly vehicles, raised
+  streaming memory. They are what fills the address space.
+- Read the crash before guessing. Event Viewer, Windows Logs, Application, the "Application Error"
+  entry for `gta_sa.exe` names the faulting module, the exception code and the offset. The same
+  address every time points at a limit or a bad mod; a different one every time, or a crash inside
+  `d3d9.dll` or the graphics driver, points at memory. Sysinternals VMMap shows how full the
+  address space is while the game runs.
+- DXVK on Windows is not the trick it is here: its `d3d9.dll` is loaded into the game's own 32-bit
+  address space, so it takes from the same budget.
+
+What a Linux player can do for them: `./gta_sa -memlog -addrspace 2048` runs the same mod set inside
+Windows' 2 GiB (see "Watching memory"). If it dies there the way it dies on Windows, it is address
+space, and the flag above is the thing to try. If it survives, look for a limit instead.
+
+If none of that helps, the honest remaining options are fewer mods or a Linux install next to
+Windows. We did say first aid.
+
 ## Getting the source to build
 
 This repository holds only the loader's own code. Before `make`, fetch the pinned DXVK native
