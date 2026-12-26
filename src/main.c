@@ -203,6 +203,24 @@ void loader_frame_tick(void)
 static int reference_records = 3000;
 static time_t start_time;
 static int stream_mb = -1, addrspace_mb = 3840;   /* -streammem and -addrspace */
+/* The radio leaves a playing station alone (same track, same bass mode) when the game is paused and something starts
+ * the station that is already on: that is how the music carries on into the pause menu's audio settings, with a
+ * motorbike's equaliser intact. Mods that keep the game running while the menu is open (co-op has to) defeat the
+ * check, and the radio restarts there with no bass mode and never gets it back. Count the menu being open as paused.
+ * SA_STOCK_RADIO=1 leaves the game's own check. */
+static void radio_menu_guard(void)
+{
+    static const uint8_t was[18] = { 0xa0,0x49,0xcb,0xb7,0x00, 0x84,0xc0, 0x75,0x09, 0xa0,0x48,0xcb,0xb7,0x00, 0x84,0xc0, 0x74,0x3d };
+    static const uint8_t now[18] = { 0x66,0xa1,0x48,0xcb,0xb7,0x00,       /* mov ax, [code pause, user pause] */
+                                     0x0a,0xc4,                           /* or  al, ah */
+                                     0x0a,0x05,0xa4,0x67,0xba,0x00,       /* or  al, [menu open] */
+                                     0x74,0x3f, 0x90,0x90 };              /* jz  not paused */
+    if (image_base != 0x400000 || image_size < 0x200000 || getenv("SA_STOCK_RADIO")) return;
+    uint8_t *q = P(0x4eb3d3);
+    if (memcmp(q, was, sizeof was)) return;
+    memcpy(q, now, sizeof now);
+    LOG("radio: an open menu counts as a pause, so the station and its bass mode carry on into the audio settings");
+}
 static void raise_game_limits(void)
 {
     static const struct { uint32_t at, was, now; const char *what; } limits[] = {
@@ -716,7 +734,7 @@ const char *loader_cmdline(void) { return guest_cmdline; }
 static void start_guest(void *unused)
 {
     for (uint32_t c = main_tls_callbacks; c && *(uint32_t *)P(c); c += 4) guest_call(*(uint32_t *)P(c), 3, image_base, 1, 0);
-    if (!plain_program) { raise_game_limits(); module_load_plugins(); }
+    if (!plain_program) { raise_game_limits(); radio_menu_guard(); module_load_plugins(); }
     loader_fault_entry();                     /* made now, so that nothing has to be set up while handling a crash */
     LOG("entering guest entry point %#x in 32-bit mode", entry_point);
     uint64_t r = guest_call(entry_point, 0);
