@@ -663,7 +663,7 @@ static pid_t start_native(const char *exe_host, const char *cmd, const char *cwd
             else { for (int i = 0; i < argc; i++) free(argv[i]); free(argv); return -(WIFEXITED(status) ? WEXITSTATUS(status) : 1) - 1000; }   /* ran and ended already */
         }
     } else if (pid > 0) waitpid(pid, NULL, 0);
-    if (!started) LOG("%s could not be started (%s), so the Windows one is used", native, strerror(e ? e : ECHILD));
+    if (!started) LOG("%s could not be started (%s), so the Windows one is used", native, e == ENOEXEC && pid < 0 ? "it ended at once; a library it needs is probably missing or too old, run it in a terminal to see" : strerror(e ? e : ECHILD));
     else { LOG("started the Linux program %s as process %d", native, (int)pid); for (int i = 1; i < argc; i++) LOG("  argument %s", argv[i]); }
     for (int i = 0; i < argc; i++) free(argv[i]);
     free(argv);
