@@ -413,6 +413,26 @@ static uint64_t cube_lock(uint32_t *a)
     t->GetLevelDesc(a[2], &d);
     return finish_rect_lock(t->LockRect((D3DCUBEMAP_FACES)a[1], a[2], &lr, rc, a[5]), t, a[1] * 32 + a[2], d, lr, rc, a[3], a[5]);
 }
+/* Volume textures: a locked box is slices of rows. */
+static size_t box_bytes(const D3DVOLUME_DESC &d, const D3DLOCKED_BOX &lb, const D3DBOX *b)
+{
+    unsigned w = b ? b->Right - b->Left : d.Width, h = b ? b->Bottom - b->Top : d.Height, z = b ? b->Back - b->Front : d.Depth;
+    unsigned rows = block_format(d.Format) ? (h + 3) / 4 : h;
+    size_t row = b && d.Width ? ((size_t)lb.RowPitch * w + d.Width - 1) / d.Width : (size_t)lb.RowPitch;
+    if (row > (size_t)lb.RowPitch) row = lb.RowPitch;
+    return z && rows ? (size_t)(z - 1) * lb.SlicePitch + (size_t)(rows - 1) * lb.RowPitch + row : 0;
+}
+static uint64_t volume_lock(uint32_t *a)       /* (this, level, out { row pitch, slice pitch, bits }, box, flags) */
+{
+    auto *t = host<IDirect3DVolumeTexture9>(a[0]); D3DVOLUME_DESC d; D3DLOCKED_BOX lb; const D3DBOX *b = a[3] ? (const D3DBOX *)P(a[3]) : nullptr;
+    uint32_t *o = (uint32_t *)P(a[2]);
+    t->GetLevelDesc(a[1], &d);
+    HRESULT hr = t->LockBox(a[1], &lb, b, a[4]);
+    if (FAILED(hr)) { o[0] = o[1] = o[2] = 0; return (uint32_t)hr; }
+    o[0] = lb.RowPitch; o[1] = lb.SlicePitch; o[2] = lock_begin(t, a[1], lb.pBits, box_bytes(d, lb, b), a[4]);
+    return 0;
+}
+static uint64_t volume_unlock(uint32_t *a) { auto *t = host<IDirect3DVolumeTexture9>(a[0]); lock_end(t, a[1]); return (uint32_t)t->UnlockBox(a[1]); }
 static uint64_t cube_unlock(uint32_t *a)
 {
     auto *t = host<IDirect3DCubeTexture9>(a[0]); lock_end(t, a[1] * 32 + a[2]);
@@ -446,6 +466,7 @@ static const Special specials[] = {
     { I_Surface9, "LockRect", surface_lock }, { I_Surface9, "UnlockRect", surface_unlock },
     { I_Texture9, "LockRect", texture_lock }, { I_Texture9, "UnlockRect", texture_unlock },
     { I_CubeTexture9, "LockRect", cube_lock }, { I_CubeTexture9, "UnlockRect", cube_unlock },
+    { I_VolumeTexture9, "LockBox", volume_lock }, { I_VolumeTexture9, "UnlockBox", volume_unlock },
     { I_VertexBuffer9, "Lock", vb_lock }, { I_VertexBuffer9, "Unlock", vb_unlock },
     { I_IndexBuffer9, "Lock", ib_lock }, { I_IndexBuffer9, "Unlock", ib_unlock },
 };

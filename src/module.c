@@ -103,6 +103,24 @@ static uint32_t export_of(struct module *m, const char *name)
 }
 uint32_t module_export(uint32_t base, const char *name) { struct module *m = module_at(base); return m ? export_of(m, name) : 0; }
 
+/* A real d3dx9_NN.dll: beside the mod or the game, one named in SA_D3DX_LIB ("none" for none at all), or the free
+ * build that Wine installs. The file is only read. */
+static int find_d3dx(const char *dll, char *path, size_t n)
+{
+    const char *named = getenv("SA_D3DX_LIB"), *prefix = getenv("WINEPREFIX"), *home = getenv("HOME"); char tries[4][PATH_MAX]; struct stat st;
+    *path = 0;
+    if (named && !strcmp(named, "none")) return 0;
+    if (named && !stat(named, &st)) { snprintf(path, n, "%s", named); return 1; }
+    if (loader_find_file(dll, path, n)) return 1;
+    snprintf(tries[0], PATH_MAX, "%s/drive_c/windows/syswow64/%s", prefix ? prefix : "", dll);
+    snprintf(tries[1], PATH_MAX, "%s/.wine/drive_c/windows/syswow64/%s", home ? home : "", dll);
+    snprintf(tries[2], PATH_MAX, "/usr/lib/wine/i386-windows/%s", dll);
+    snprintf(tries[3], PATH_MAX, "/usr/lib/i386-linux-gnu/wine/i386-windows/%s", dll);
+    for (int i = (prefix ? 0 : 1); i < 4; i++) if (!stat(tries[i], &st) && S_ISREG(st.st_mode)) { snprintf(path, n, "%s", tries[i]); return 1; }
+    *path = 0;
+    return 0;
+}
+
 /* Where an import points: another loaded library, a library found on disk, the loader's own
  * implementation, or a stub that reports the missing function when called. */
 static uint32_t resolve(const char *dll, const char *name, struct module *for_whom)
@@ -113,25 +131,12 @@ static uint32_t resolve(const char *dll, const char *name, struct module *for_wh
      * real library is used when there is one: beside the mod or the game, or the free build that Wine installs. */
     if (!m && !strncasecmp(dll, "d3dx9_", 6) && import_available(dll, name) != 1) {
         static int told; char path[PATH_MAX * 2] = "";
-        if (!loader_find_file(dll, path, sizeof path)) {
-            const char *prefix = getenv("WINEPREFIX"), *home = getenv("HOME"); char tries[4][PATH_MAX]; struct stat st;
-            snprintf(tries[0], PATH_MAX, "%s/drive_c/windows/syswow64/%s", prefix ? prefix : "", dll);
-            snprintf(tries[1], PATH_MAX, "%s/.wine/drive_c/windows/syswow64/%s", home ? home : "", dll);
-            snprintf(tries[2], PATH_MAX, "/usr/lib/wine/i386-windows/%s", dll);
-            snprintf(tries[3], PATH_MAX, "/usr/lib/i386-linux-gnu/wine/i386-windows/%s", dll);
-            const char *named = getenv("SA_D3DX_LIB");
-            if (named && !stat(named, &st)) snprintf(path, sizeof path, "%s", named);
-            for (int i = (prefix ? 0 : 1); i < 4 && !*path; i++) if (!stat(tries[i], &st) && S_ISREG(st.st_mode)) snprintf(path, sizeof path, "%s", tries[i]);
-        }
+        find_d3dx(dll, path, sizeof path);
         if (*path) {
             if (!told++) LOG("%s needs %s: using %s", for_whom ? for_whom->name : "a plugin", dll, path);
             uint32_t base = module_load_file(path, dll);
             m = base ? module_at(base) : NULL;
-        } else if (!told++)
-            LOG("WARNING: %s needs %s (first for %s), Microsoft's Direct3D helper library, which is not part of this program. "
-                "With Wine installed its free build of that file is found by itself; otherwise put a 32-bit %s beside the mod "
-                "or name one in SA_D3DX_LIB. Without it the mod stops the game when it calls such a function.",
-                for_whom ? for_whom->name : "a plugin", dll, name, dll);
+        }
         if (m && (r = export_of(m, name))) return r;
         m = NULL;
     }
@@ -263,6 +268,22 @@ uint32_t module_load_file(const char *path, const char *name)
         nmods--;
         pthread_mutex_unlock(&mod_lock);
         return 0;
+    }
+    /* The same for Microsoft's Direct3D helper library, where the plugin wants more of it than the loader has. */
+    for (uint32_t d = base + imports; imports && R32(d, 12); d += 20) {
+        const char *dll = P(base + R32(d, 12)); char disk[PATH_MAX * 2];
+        if (strncasecmp(dll, "d3dx9_", 6) || find_module(dll) || find_d3dx(dll, disk, sizeof disk)) continue;
+        uint32_t ilt = base + (R32(d, 0) ? R32(d, 0) : R32(d, 16));
+        for (int i = 0; R32(ilt, 4 * i); i++) {
+            uint32_t v = R32(ilt, 4 * i);
+            if ((v & 0x80000000u) || import_available(dll, P(base + v + 2)) == 1) continue;
+            LOG("%s is NOT loaded: it needs %s (first for %s), Microsoft's Direct3D helper library, which is not part of this program."
+                " The game goes on without this plugin. With Wine installed its free build of that file is found by itself;"
+                " otherwise put a 32-bit %s beside the plugin, or name one in SA_D3DX_LIB.", name, dll, (char *)P(base + v + 2), dll);
+            nmods--;
+            pthread_mutex_unlock(&mod_lock);
+            return 0;
+        }
     }
     for (uint32_t d = base + imports; imports && R32(d, 12); d += 20) {
         const char *dll = P(base + R32(d, 12));

@@ -177,6 +177,25 @@ or crashes when it needs one of the missing files.
 `MSVCP140.dll` and the like) is left out with a line that names it and the runtime, and the game
 starts without it. Those DLLs are not part of this program.
 
+**Shader mods and d3dx9.** Mods that bring their own Direct3D 9 shaders usually call Microsoft's
+helper library `d3dx9_NN.dll` for more than the few functions this program has of its own (effect
+files, meshes, texture loading). That library is not part of this program. A real one is used when
+there is one, looked for in this order: the file named in `SA_D3DX_LIB`, a `d3dx9_NN.dll` beside the
+mod or the game, then the free build that Wine installs (`$WINEPREFIX` or `~/.wine` under
+`drive_c/windows/syswow64`, then `/usr/lib/wine/i386-windows`). The file is only read, Wine itself
+is not started, and the terminal names the file in use. Without one the plugin is left out with a
+line that says so and the game starts without it; `SA_D3DX_LIB=none` forces that. PNG textures such
+mods load are read with the system's libpng.
+
+Such mods need the Vulkan renderer (DXVK). The loader's own OpenGL renderer translates the game's
+shaders, not shader model 3 with its extra inputs, so under `-opengl` the mod loads but its picture
+stays black. Expect the frame rate these mods cost on Windows: deferred lighting, clouds and
+ambient light at full resolution keep an integrated graphics chip fully busy. The mod's own
+settings file is the place to turn effects down.
+
+A plugin that opens `resources/file` without a folder gets the file from its own folder when the
+game folder has none by that name.
+
 **Plugins that download.** `libcurl.dll` is provided for plugins that fetch a file, such as
 CrashInfo's list of known crashes. The download is made by the system's curl, over http or https
 only, and each one is named in the terminal ("a plugin downloads ..."). `SA_NO_PLUGIN_DOWNLOADS=1`
