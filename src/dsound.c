@@ -446,6 +446,7 @@ SFN(fx_SetAllParameters)
     e->gain = p[2] < -15 ? -15 : p[2] > 15 ? 15 : p[2];
     b->eq_on = 0; for (int n = 0; n < EQ_BANDS; n++) b->eq_on |= b->eq[n].gain != 0;
     b->eq_rate = 0;
+    if (getenv("SA_EQLOG")) LOG("DirectSound: band %u raw %.1f Hz %.1f wide %+.2f dB", d[2], p[0], p[1], p[2]);
     static int told, all = -1; if (all < 0) all = getenv("SA_EQLOG") != NULL;
     if (all || (e->gain != 0 && told++ < 4))
         LOG("DirectSound: equaliser band %u at %.0f Hz, %.0f semitones wide, %+.1f dB", d[2], e->center, e->bw, e->gain);
@@ -468,12 +469,14 @@ SFN(b_GetObjectInPath)
     uint32_t obj = com_new("IDirectSoundFX", fx_methods, sizeof fx_methods / sizeof *fx_methods, 9, 12), *d = COM_DATA(obj);
     d[0] = a[0]; d[1] = *(uint32_t *)P(a[3]) == 0xc03ca9fe;   /* the buffer, and whether the equaliser interface was asked for */
     d[2] = a[2];                                               /* which of the buffer's effects */
+    if (getenv("SA_EQLOG")) LOG("DirectSound: effect %u asked for on buffer %p", a[2], (void *)COM_DATA(a[0]));
     *(uint32_t *)P(a[4]) = obj;
     return 0;
 }
 SFN(b_SetFX)
 {
     struct buffer *b = BUF(a);
+    if (getenv("SA_EQLOG")) LOG("DirectSound: SetFX with %u effects on buffer %p (playing %d)", a[1], (void *)b, b->playing);
     pthread_mutex_lock(&mix_lock);                               /* a new list of effects starts flat; an empty one removes them */
     b->eq_on = 0; memset(b->eq, 0, sizeof b->eq);
     pthread_mutex_unlock(&mix_lock);
