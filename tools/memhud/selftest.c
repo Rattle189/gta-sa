@@ -2,7 +2,7 @@
  * pools, counters and do-nothing text functions at the addresses the plugin uses, plays Windows for
  * the handful of functions it imports, and prints what the plugin would have drawn. It says nothing
  * about whether the addresses are right in the real game; it checks everything else.
- *   gcc -m32 -O1 -o build/selftest selftest.c -lpthread && build/selftest loader && build/selftest windows */
+ *   gcc -m32 -O1 -o build/selftest selftest.c -lpthread && build/selftest loader && build/selftest windows && build/selftest old */
 #define _GNU_SOURCE
 #include <asm/ldt.h>
 #include <pthread.h>
@@ -23,7 +23,7 @@
 #undef s
 #undef n
 
-static int as_loader, key, printed;
+static int as_loader, old_loader, key, printed;
 static u32 __stdcall fake_memstats(u32 *out, u32 bytes)
 {
     u32 v[12] = { 1, 3840u << 10, 2950u << 10, 1400u << 10, 890u << 10, 150u << 10, 700u << 10, 5000u << 10, 96, 40, 9, 0 };
@@ -49,6 +49,7 @@ __stdcall int VirtualProtect(void *at, u32 size, u32 prot, u32 *old) { *old = 0x
 __stdcall u32 VirtualQuery(const void *at, void *out, u32 size)
 {
     u32 a = (u32)at, *m = out;
+    if (old_loader) { memset(m, 0, 28); m[0] = m[1] = a & ~0xfffu; m[3] = 4096; m[4] = 0x1000; m[6] = 0x20000; return 28; }   /* what the loader answers */
     static const struct { u32 from, to, state, type; } r[] = {
         { 0x10000, 0x400000, 0x10000, 0 }, { 0x400000, 0x1000000, 0x1000, 0x1000000 }, { 0x1000000, 0x5e000000, 0x1000, 0x20000 },
         { 0x5e000000, 0x70c00000, 0x10000, 0 }, { 0x70c00000, 0x7ffe0000, 0x2000, 0x20000 }, { 0x7ffe0000, 0x7fff0000, 0x10000, 0 } };
@@ -88,6 +89,7 @@ static void frame(void) { u32 site = 0x53E4FF; ((void (*)(void))(site + 5 + *(u3
 int main(int argc, char **argv)
 {
     as_loader = argc > 1 && !strcmp(argv[1], "loader");
+    old_loader = argc > 1 && !strcmp(argv[1], "old");
     setvbuf(stdout, 0, _IONBF, 0);
     if (mmap((void *)0x400000, 0x900000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void *)0x400000) { puts("cannot map the stand-in image"); return 2; }
     memset((void *)0x401000, 0xCC, 0x456000);
@@ -109,7 +111,7 @@ int main(int argc, char **argv)
     if (syscall(SYS_modify_ldt, 0x11, &d, sizeof d)) { puts("no LDT entry"); return 2; }
     __asm__("movw %w0, %%fs" : : "r"((1 << 3) | 7));
 
-    printf("as %s\n", as_loader ? "sa-loader" : "Windows");
+    printf("as %s\n", as_loader ? "sa-loader" : old_loader ? "an sa-loader without figures" : "Windows");
     plugin_main(0x10000000, 1, 0);
     if (*(u32 *)0x53E500 + 0x53E504 == HUD_DRAW) { puts("FAIL the call was not redirected"); return 1; }
     frame(); usleep(400000);
@@ -119,7 +121,7 @@ int main(int argc, char **argv)
     key = 1; frame(); key = 0; usleep(400000);
     printed = 0; frame(); int hidden = printed;
     printf(" game HUD drawn %d times of 6; lines: %d, %d, %d\n", hud_calls, full, one, hidden);
-    int ok = hud_calls == 6 && full >= 9 && one == 1 && hidden == 0;
+    int ok = hud_calls == 6 && (old_loader ? full == 1 : full >= 9) && one == 1 && hidden == 0;
 
     /* an exe that is not 1.0 US: the plugin must leave it alone */
     *(u32 *)0x53E500 = 0x58FB00 - 0x53E504;

@@ -97,6 +97,7 @@ typedef u32 (__stdcall *memstats_fn)(u32 *, u32);
 typedef int (__stdcall *procmem_fn)(u32, u32 *, u32);
 static memstats_fn loader_stats;                             /* only under sa-loader */
 static procmem_fn process_memory;                            /* only on Windows */
+static int loader_too_old;                                   /* an sa-loader from before sa_loader_memstats: it has no figures to give */
 static volatile u32 stack_base, stack_low, stack_now, stack_peak, stack_size;   /* main thread, bytes, noted by the game's thread */
 
 static u32 pool_use(u32 at, u32 *size)
@@ -119,6 +120,12 @@ static void sample(void)
 #define BEGIN(lv) do { o.p = L[k].text; o.end = L[k].text + LINE_LEN - 1; L[k].level = (lv); L[k].text[0] = 0; } while (0)
     u32 total = 0, used = 0, largest = 0, outside = 0;       /* KiB, for the short line */
     int full = mode != 2;
+
+    if (loader_too_old) {
+        BEGIN(2); s(&o, "memhud: this sa-loader is too old to give memory figures. Rebuild it from the current source."); k++;
+        set_lines[w] = k; set_now = w;
+        return;
+    }
 
     if (loader_stats) {
         u32 v[12]; memset(v, 0, sizeof v);
@@ -316,6 +323,9 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
     u32 k32 = GetModuleHandleA("kernel32.dll");
     loader_stats = (memstats_fn)GetProcAddress(k32, "sa_loader_memstats");
     if (!loader_stats) {
+        /* Windows calls the page at address 0 free. A loader that has no figures calls everything committed. */
+        u32 m[7]; memset(m, 0, sizeof m);
+        if (VirtualQuery((void *)0, m, 28) >= 28 && m[4] == 0x1000) loader_too_old = 1;
         process_memory = (procmem_fn)GetProcAddress(k32, "K32GetProcessMemoryInfo");
         if (!process_memory) { u32 ps = LoadLibraryA("psapi.dll"); if (ps) process_memory = (procmem_fn)GetProcAddress(ps, "GetProcessMemoryInfo"); }
     }
@@ -325,6 +335,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
     *(u32 *)(call + 1) = (u32)hud_draw - (HUD_CALL + 5);
     VirtualProtect((void *)HUD_CALL, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void *)HUD_CALL, 5);
-    say(loader_stats ? "memhud: on, with the loader's figures (F9 or the key in memhud.ini switches the view)" : "memhud: on, with Windows' figures (F9 or the key in memhud.ini switches the view)");
+    say(loader_too_old ? "memhud: this sa-loader is too old to give memory figures; rebuild it from the current source. Until then the overlay only says so." :
+        loader_stats ? "memhud: on, with the loader's figures (F9 or the key in memhud.ini switches the view)" : "memhud: on, with Windows' figures (F9 or the key in memhud.ini switches the view)");
     return 1;
 }
