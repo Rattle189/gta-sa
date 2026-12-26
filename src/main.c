@@ -210,16 +210,26 @@ static int stream_mb = -1, addrspace_mb = 3840;   /* -streammem and -addrspace *
  * SA_STOCK_RADIO=1 leaves the game's own check. */
 static void radio_menu_guard(void)
 {
-    static const uint8_t was[18] = { 0xa0,0x49,0xcb,0xb7,0x00, 0x84,0xc0, 0x75,0x09, 0xa0,0x48,0xcb,0xb7,0x00, 0x84,0xc0, 0x74,0x3d };
-    static const uint8_t now[18] = { 0x66,0xa1,0x48,0xcb,0xb7,0x00,       /* mov ax, [code pause, user pause] */
-                                     0x0a,0xc4,                           /* or  al, ah */
-                                     0x0a,0x05,0xa4,0x67,0xba,0x00,       /* or  al, [menu open] */
-                                     0x74,0x3f, 0x90,0x90 };              /* jz  not paused */
+    /* Both places read "mov al,[user pause] / test / jne paused / mov al,[code pause] / test / jcc": 18 bytes, rewritten as
+     * "mov ax,[code pause, user pause] / or al,ah / or al,[menu open] / jcc / nop nop".
+     * 0x4eb3d3, starting a station: when paused, the station already playing is left alone.
+     * 0x4eb9d9, the radio's service: when paused it runs the menu's station changes, otherwise the in-game retune. */
+    static const struct { uint32_t at; uint8_t jcc_was[4], jcc_now[2]; } spots[] = {
+        { 0x4eb3d3, { 0x75, 0x09, 0x74, 0x3d }, { 0x74, 0x3f } },
+        { 0x4eb9d9, { 0x75, 0x19, 0x75, 0x10 }, { 0x75, 0x12 } },
+    };
     if (image_base != 0x400000 || image_size < 0x200000 || getenv("SA_STOCK_RADIO")) return;
-    uint8_t *q = P(0x4eb3d3);
-    if (memcmp(q, was, sizeof was)) return;
-    memcpy(q, now, sizeof now);
-    LOG("radio: an open menu counts as a pause, so the station and its bass mode carry on into the audio settings");
+    int done = 0;
+    for (size_t i = 0; i < sizeof spots / sizeof spots[0]; i++) {
+        uint8_t *q = P(spots[i].at);
+        const uint8_t was[18] = { 0xa0,0x49,0xcb,0xb7,0x00, 0x84,0xc0, spots[i].jcc_was[0],spots[i].jcc_was[1],
+                                  0xa0,0x48,0xcb,0xb7,0x00, 0x84,0xc0, spots[i].jcc_was[2],spots[i].jcc_was[3] };
+        const uint8_t now[18] = { 0x66,0xa1,0x48,0xcb,0xb7,0x00, 0x0a,0xc4, 0x0a,0x05,0xa4,0x67,0xba,0x00,
+                                  spots[i].jcc_now[0],spots[i].jcc_now[1], 0x90,0x90 };
+        if (memcmp(q, was, sizeof was)) continue;
+        memcpy(q, now, sizeof now); done++;
+    }
+    if (done) LOG("radio: an open menu counts as a pause (%d of 2 checks), so the audio settings keep and change the station as in a paused game", done);
 }
 static void raise_game_limits(void)
 {
