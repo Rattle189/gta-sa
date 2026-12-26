@@ -122,7 +122,7 @@ static void sample(void)
     int full = mode != 2;
 
     if (loader_too_old) {
-        BEGIN(2); s(&o, "memhud: this sa-loader is too old to give memory figures. Rebuild it from the current source."); k++;
+        BEGIN(2); s(&o, "memhud: this gta_sa-linux is too old to give memory figures. Rebuild it from the current source."); k++;
         set_lines[w] = k; set_now = w;
         return;
     }
@@ -132,7 +132,7 @@ static void sample(void)
         loader_stats(v, sizeof v);
         total = v[1]; used = v[2]; largest = v[5]; outside = v[7];
         if (full) {
-            BEGIN(3); s(&o, "Memory: sa-loader, "); s(&o, v[11] ? "OpenGL" : "DXVK"); s(&o, ", "); mb(&o, total); s(&o, " MB for the game"); k++;
+            BEGIN(3); s(&o, "Memory: Linux, "); s(&o, v[11] ? "OpenGL" : "DXVK"); s(&o, ", "); mb(&o, total); s(&o, " MB for the game"); k++;
             u32 pc = percent(used, total);
             BEGIN(largest < (64u << 10) ? 2 : largest < (192u << 10) && level_of(pc) < 1 ? 1 : level_of(pc));
             s(&o, "Address space: "); mb(&o, used); s(&o, " MB used ("); n(&o, pc); s(&o, "%), "); mb(&o, v[4]); s(&o, " free, largest block "); mb(&o, largest); k++;
@@ -335,7 +335,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
     *(u32 *)(call + 1) = (u32)hud_draw - (HUD_CALL + 5);
     VirtualProtect((void *)HUD_CALL, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void *)HUD_CALL, 5);
-    say(loader_too_old ? "memhud: this sa-loader is too old to give memory figures; rebuild it from the current source. Until then the overlay only says so." :
+    say(loader_too_old ? "memhud: this gta_sa-linux is too old to give memory figures; rebuild it from the current source. Until then the overlay only says so." :
         loader_stats ? "memhud: on, with the loader's figures (F9 or the key in memhud.ini switches the view)" : "memhud: on, with Windows' figures (F9 or the key in memhud.ini switches the view)");
     return 1;
 }
