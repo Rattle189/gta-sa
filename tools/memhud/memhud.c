@@ -122,7 +122,7 @@ static void sample(void)
     int full = mode != 2;
 
     if (loader_too_old) {
-        BEGIN(2); s(&o, "memhud: this sa-loader is too old to give memory figures. Rebuild it from the current source."); k++;
+        BEGIN(2); s(&o, "memhud: this gta_sa-linux is too old to give memory figures. Rebuild it from the current source."); k++;
         set_lines[w] = k; set_now = w;
         return;
     }
@@ -335,7 +335,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
     *(u32 *)(call + 1) = (u32)hud_draw - (HUD_CALL + 5);
     VirtualProtect((void *)HUD_CALL, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), (void *)HUD_CALL, 5);
-    say(loader_too_old ? "memhud: this sa-loader is too old to give memory figures; rebuild it from the current source. Until then the overlay only says so." :
+    say(loader_too_old ? "memhud: this gta_sa-linux is too old to give memory figures; rebuild it from the current source. Until then the overlay only says so." :
         loader_stats ? "memhud: on, with the loader's figures (F9 or the key in memhud.ini switches the view)" : "memhud: on, with Windows' figures (F9 or the key in memhud.ini switches the view)");
     return 1;
 }
