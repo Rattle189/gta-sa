@@ -104,6 +104,33 @@ static uint32_t resolve(const char *dll, const char *name, struct module *for_wh
 {
     struct module *m = find_module(dll);
     uint32_t r;
+    /* Microsoft's Direct3D helper library, d3dx9_NN.dll: the loader has a few of its functions. For any other one a
+     * real library is used when there is one: beside the mod or the game, or the free build that Wine installs. */
+    if (!m && !strncasecmp(dll, "d3dx9_", 6) && import_available(dll, name) != 1) {
+        static int told; char path[PATH_MAX * 2] = "";
+        if (!loader_find_file(dll, path, sizeof path)) {
+            const char *prefix = getenv("WINEPREFIX"), *home = getenv("HOME"); char tries[4][PATH_MAX]; struct stat st;
+            snprintf(tries[0], PATH_MAX, "%s/drive_c/windows/syswow64/%s", prefix ? prefix : "", dll);
+            snprintf(tries[1], PATH_MAX, "%s/.wine/drive_c/windows/syswow64/%s", home ? home : "", dll);
+            snprintf(tries[2], PATH_MAX, "/usr/lib/wine/i386-windows/%s", dll);
+            snprintf(tries[3], PATH_MAX, "/usr/lib/i386-linux-gnu/wine/i386-windows/%s", dll);
+            const char *named = getenv("SA_D3DX_LIB");
+            if (named && !stat(named, &st)) snprintf(path, sizeof path, "%s", named);
+            for (int i = (prefix ? 0 : 1); i < 4 && !*path; i++) if (!stat(tries[i], &st) && S_ISREG(st.st_mode)) snprintf(path, sizeof path, "%s", tries[i]);
+        }
+        if (*path) {
+            if (!told++) LOG("%s needs %s: using %s", for_whom ? for_whom->name : "a plugin", dll, path);
+            uint32_t base = module_load_file(path, dll);
+            m = base ? module_at(base) : NULL;
+        } else if (!told++)
+            LOG("WARNING: %s needs %s (first for %s), Microsoft's Direct3D helper library, which is not part of this program. "
+                "With Wine installed its free build of that file is found by itself; otherwise put a 32-bit %s beside the mod "
+                "or name one in SA_D3DX_LIB. Without it the mod stops the game when it calls such a function.",
+                for_whom ? for_whom->name : "a plugin", dll, name, dll);
+        if (m && (r = export_of(m, name))) return r;
+        m = NULL;
+    }
+    else if (m && !strncasecmp(dll, "d3dx9_", 6) && import_available(dll, name) == 1) m = NULL;   /* ours stays in use where it was before */
     if (!m && !import_dll_known(dll)) {                     /* not a library the loader stands in for: look on disk */
         uint32_t base = module_load(dll);
         m = base ? module_at(base) : NULL;
@@ -449,6 +476,25 @@ int module_check_plugins(void)
     int cut = check_archives_in(dir, "", 0);
     if (!cut) printf("None is cut short.\n");
     return bad + cut;
+}
+
+/* ResolveDelayLoadedAPI(module, descriptor, hook, system hook, thunk, flags): a library that loads another one only
+ * when it is first needed calls this with the slot to fill. The descriptor (Microsoft's IMAGE_DELAYLOAD_DESCRIPTOR)
+ * names the other library and has the slot table and the name table side by side. */
+uint64_t k_ResolveDelayLoadedAPI(uint32_t *a)
+{
+    uint32_t base = a[0], d = a[1], thunk = a[4];
+    uint32_t fix = (R32(d, 0) & 1) ? base : 0;
+    const char *dll = P(fix + R32(d, 4));
+    uint32_t iat = fix + R32(d, 12), ilt = fix + R32(d, 16), i = (thunk - iat) / 4, v = R32(ilt, 4 * i);
+    char ord[16]; const char *fn;
+    if (v & 0x80000000u) { snprintf(ord, sizeof ord, "#%u", v & 0xffff); fn = ord; } else fn = P(fix + v + 2);
+    pthread_mutex_lock(&mod_lock);
+    uint32_t r = resolve(dll, fn, module_at(base));
+    pthread_mutex_unlock(&mod_lock);
+    if (trace) LOG("  delay-loaded %s!%s -> %#x", dll, fn, r);
+    R32(thunk, 0) = r;
+    return r;
 }
 
 /* ---- resources -------------------------------------------------------------

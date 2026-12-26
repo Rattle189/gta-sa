@@ -3,6 +3,7 @@
  * only need a plausible answer. */
 #define _GNU_SOURCE
 #include "loader.h"
+#include <dlfcn.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -426,7 +427,59 @@ SFN(u_GetMonitorInfoW)
     return 1;
 }
 SFN(fail_hresult3) { (void)a; return 0x80004005u; }
+SFN(fail_hresult) { (void)a; return 0x80004005u; }
 SFN(x_CreateTextureFromResource) { if (a[14]) *(uint32_t *)P(a[14]) = 0; return 0x80004005u; }
+/* ---- textures from PNG files for a real d3dx9 library -------------------------------------
+ * A real d3dx9 library (see resolve() in module.c) reads DDS, BMP and TGA files by itself and hands every other
+ * format to Windows' imaging component, which is not here. PNG files are therefore decoded by the system's libpng
+ * (its "simplified API": png_image_begin_read_from_file, png_image_finish_read), wrapped as an uncompressed DDS
+ * image in memory and passed to the library's own D3DXCreateTextureFromFileInMemoryEx, which does the rest
+ * (size, mip levels, format, filtering) as it would have. Every other file goes to the library unchanged. */
+struct png_image_s { void *opaque; uint32_t version, width, height, format, flags, colormap_entries, warning_or_error; char message[64]; };
+static uint8_t *png_as_dds(const char *host_file, uint32_t *size_out)
+{
+    static void *png; static int (*begin)(struct png_image_s *, const char *), (*finish)(struct png_image_s *, const void *, void *, int32_t, void *);
+    static void (*done)(struct png_image_s *); static int tried;
+    if (!tried++) {
+        png = dlopen("libpng16.so.16", RTLD_NOW);
+        if (png) { begin = dlsym(png, "png_image_begin_read_from_file"); finish = dlsym(png, "png_image_finish_read"); done = dlsym(png, "png_image_free"); }
+        if (!png || !begin || !finish || !done) { LOG("WARNING: libpng16 was not found on this system; PNG textures of plugins cannot be loaded"); png = NULL; }
+    }
+    if (!png) return NULL;
+    struct png_image_s im; memset(&im, 0, sizeof im); im.version = 1;
+    if (!begin(&im, host_file)) return NULL;
+    im.format = 0x13;                                        /* 8-bit blue, green, red, alpha */
+    uint32_t bytes = im.width * im.height * 4, *dds = lalloc(128 + bytes, 1);
+    if (!dds || !finish(&im, NULL, dds + 32, 0, NULL)) { done(&im); if (dds) lfree(dds); return NULL; }
+    dds[0] = 0x20534444; dds[1] = 124; dds[2] = 0x100f; dds[3] = im.height; dds[4] = im.width; dds[5] = im.width * 4;
+    dds[19] = 32; dds[20] = 0x41; dds[22] = 32; dds[23] = 0xff0000; dds[24] = 0xff00; dds[25] = 0xff; dds[26] = 0xff000000u; dds[27] = 0x1000;
+    *size_out = 128 + bytes;
+    return (uint8_t *)dds;
+}
+static uint32_t real_d3dx(const char *fn) { uint32_t m = module_find("d3dx9_43.dll"); return m ? module_export(m, fn) : 0; }
+static int is_png(const char *host_file)
+{
+    uint8_t sig[8] = { 0 }; FILE *f = fopen(host_file, "rb"); if (!f) return 0;
+    size_t n = fread(sig, 1, 8, f); fclose(f);
+    return n == 8 && !memcmp(sig, "\x89PNG\r\n\x1a\n", 8);
+}
+SFN(x_CreateTextureFromFileExA)                /* (device, file, width, height, mips, usage, format, pool, filter, mip filter, colour key, info, palette, out) */
+{
+    char host[PATH_MAX * 2]; loader_host_path(P(a[1]), host, 0);
+    uint32_t mem = real_d3dx("D3DXCreateTextureFromFileInMemoryEx"), file = real_d3dx("D3DXCreateTextureFromFileExA"), size = 0;
+    if (!mem || !file) { if (a[13]) *(uint32_t *)P(a[13]) = 0; return 0x80004005u; }
+    if (!is_png(host)) return (uint32_t)guest_call(file, 14, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+    uint8_t *dds = png_as_dds(host, &size);
+    if (!dds) { LOG("the PNG texture %s could not be read", (char *)P(a[1])); if (a[13]) *(uint32_t *)P(a[13]) = 0; return 0x80004005u; }
+    uint32_t r = (uint32_t)guest_call(mem, 15, a[0], G(dds), size, a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+    lfree(dds);
+    return r;
+}
+SFN(x_CreateTextureFromFileA)                  /* (device, file, out): the same with every setting at "default" */
+{
+    uint32_t b[14] = { a[0], a[1], 0xffffffffu, 0xffffffffu, 0xffffffffu, 0, 0, 1, 0xffffffffu, 0xffffffffu, 0, 0, 0, a[2] };
+    return x_CreateTextureFromFileExA(b);
+}
 SFN(x_CreateEffectFromResource)
 {
     static int told;
@@ -513,13 +566,14 @@ static int nmappings;
 static pthread_mutex_t mapping_lock = PTHREAD_MUTEX_INITIALIZER;
 #define MAPPING_BASE 0x6d000000u
 static int mapping_named(const char *name) { for (int i = 0; i < nmappings; i++) if (*mappings[i].name && !strcasecmp(mappings[i].name, name)) return i; return -1; }
+static int mapping_free(void) { for (int i = 0; i < nmappings; i++) if (!mappings[i].mem) return i; return -1; }   /* a slot whose view was unmapped */
 SFN(k_CreateFileMappingA)
 {
     const char *name = a[5] ? P(a[5]) : ""; uint64_t size = (uint64_t)a[3] << 32 | a[4];
     pthread_mutex_lock(&mapping_lock);
     int i = *name ? mapping_named(name) : -1; uint32_t r = 0;
     if (i >= 0) { set_err(183); r = MAPPING_BASE + i; }                    /* exists already: the same one, as Windows does */
-    else if (nmappings < 64) {
+    else if (nmappings < 64 || mapping_free() >= 0) {
         struct handle *f = a[0] != INVALID ? get_handle(a[0], H_FILE) : NULL; struct stat st;
         if (f && !fstat(f->fd, &st) && (!size || size > (uint64_t)st.st_size)) { if (!size) size = st.st_size; }
         if (a[0] != INVALID && !f) set_err(6);
@@ -529,7 +583,7 @@ SFN(k_CreateFileMappingA)
             if (!mem) set_err(8);
             else {
                 if (f) { uint64_t done = 0; ssize_t n; while (done < size && (n = pread(f->fd, mem + done, size - done, done)) > 0) done += n; }
-                i = nmappings++; snprintf(mappings[i].name, sizeof mappings[i].name, "%s", name); mappings[i].mem = mem; mappings[i].size = size;
+                i = mapping_free() >= 0 ? mapping_free() : nmappings++; snprintf(mappings[i].name, sizeof mappings[i].name, "%s", name); mappings[i].mem = mem; mappings[i].size = size;
                 set_err(0); r = MAPPING_BASE + i;
             }
         }
@@ -552,7 +606,31 @@ SFN(k_MapViewOfFile)
     if (i >= (uint32_t)nmappings || off + a[4] > mappings[i].size) { set_err(i >= (uint32_t)nmappings ? 6 : 87); return 0; }
     return G(mappings[i].mem + off);
 }
-SFN(k_UnmapViewOfFile) { (void)a; return 1; }                              /* the block stays: other views may still look at it */
+SFN(k_UnmapViewOfFile)                         /* a named block stays, since other views may still look at it; a nameless one is given back */
+{
+    pthread_mutex_lock(&mapping_lock);
+    for (int i = 0; i < nmappings; i++)
+        if (mappings[i].mem && G(mappings[i].mem) == a[0] && !*mappings[i].name) { lfree(mappings[i].mem); mappings[i].mem = NULL; mappings[i].size = 0; break; }
+    pthread_mutex_unlock(&mapping_lock);
+    return 1;
+}
+uint64_t k_ResolveDelayLoadedAPI(uint32_t *a);
+SFN(k_CreateFileMappingW)
+{
+    uint32_t b[6]; memcpy(b, a, sizeof b); char *name = NULL;
+    if (a[5]) { const uint16_t *w = P(a[5]); size_t n = 0; while (w[n]) n++; name = lalloc(n + 1, 0); for (size_t k = 0; k <= n; k++) name[k] = w[k] < 0x80 ? (char)w[k] : '?'; b[5] = G(name); }
+    uint64_t r = k_CreateFileMappingA(b);
+    if (name) lfree(name);
+    return r;
+}
+SFN(u_IntersectRect)                           /* (out, a, b): the overlap of two rectangles; empty gives zeros and FALSE */
+{
+    int32_t *o = P(a[0]), *x = P(a[1]), *y = P(a[2]);
+    int32_t l = x[0] > y[0] ? x[0] : y[0], t = x[1] > y[1] ? x[1] : y[1], r = x[2] < y[2] ? x[2] : y[2], b = x[3] < y[3] ? x[3] : y[3];
+    if (l >= r || t >= b) { o[0] = o[1] = o[2] = o[3] = 0; return 0; }
+    o[0] = l; o[1] = t; o[2] = r; o[3] = b; return 1;
+}
+
 
 /* Wait for one or all of several objects, by asking each in turn (Microsoft's documentation of WaitForMultipleObjects). */
 SFN(k_WaitForMultipleObjects)
@@ -893,6 +971,8 @@ const struct import_def extra_defs[] = {
     {U,"MonitorFromWindow",2,u_MonitorFromWindow}, {U,"GetMonitorInfoW",2,u_GetMonitorInfoW},
     {"GDI32.dll","GetStockObject",1,zero},
     {"COMCTL32.dll","#410",4,zero}, {"COMCTL32.dll","#412",3,zero}, {"COMCTL32.dll","#413",4,zero},   /* window subclassing: declined */
+    {"d3dx9_43.dll","D3DXCreateTextureFromFileExA",14,x_CreateTextureFromFileExA}, {"d3dx9_43.dll","D3DXCreateTextureFromFileA",3,x_CreateTextureFromFileA},
+    {"windowscodecs.dll","WICCreateImagingFactory_Proxy",2,fail_hresult},
     {"d3dx9_43.dll","D3DXCreateTextureFromResourceExW",15,x_CreateTextureFromResource},
     {"d3dx9_43.dll","D3DXGetImageInfoFromResourceW",3,fail_hresult3}, {"d3dx9_43.dll","D3DXCreateEffectFromResourceW",9,x_CreateEffectFromResource},
     {K,"CopyFileW",3,k_CopyFileW}, {K,"CreateDirectoryW",2,k_CreateDirectoryW}, {K,"DeleteFileW",1,k_DeleteFileW}, {K,"MoveFileExW",3,k_MoveFileW},
@@ -907,6 +987,16 @@ const struct import_def extra_defs[] = {
     {K,"AcquireSRWLockShared",1,k_AcquireSRWShared}, {K,"ReleaseSRWLockShared",1,k_ReleaseSRW}, {K,"SetEvent",1,k_SetEvent},
     {K,"DisableThreadLibraryCalls",1,one}, {K,"SetThreadStackGuarantee",1,one}, {K,"FormatMessageW",7,zero},
     /* other processes, thread inspection and job objects: declined */
+    {K,"CreateFileMappingW",6,k_CreateFileMappingW}, {K,"IsBadStringPtrA",2,zero}, {K,"IsBadStringPtrW",2,zero},
+    {K,"DelayLoadFailureHook",2,zero}, {K,"ResolveDelayLoadedAPI",6,k_ResolveDelayLoadedAPI}, {U,"IntersectRect",3,u_IntersectRect},
+    {"ole32.dll","CreateStreamOnHGlobal",3,fail_hresult},
+    /* What a real d3dx9 library imports but only uses for fonts, for compiling shader source and for .x files: answered
+     * with "failed", so that those of its functions fail cleanly and the rest (effects, textures, maths) works. */
+    {"d3dcompiler_43.dll","D3DCompile",11,fail_hresult}, {"d3dcompiler_43.dll","D3DDisassemble",5,fail_hresult}, {"d3dcompiler_43.dll","D3DPreprocess",7,fail_hresult},
+    {"d3dxof.dll","DirectXFileCreate",1,fail_hresult},
+    {"GDI32.dll","CreateFontIndirectW",1,zero}, {"GDI32.dll","GetCharacterPlacementW",6,zero}, {"GDI32.dll","GetCurrentObject",2,zero},
+    {"GDI32.dll","GetGlyphOutlineW",7,zero}, {"GDI32.dll","GetObjectW",3,zero}, {"GDI32.dll","GetOutlineTextMetricsW",3,zero},
+    {"GDI32.dll","GetTextExtentExPointW",7,zero}, {"GDI32.dll","GetTextMetricsA",2,zero}, {"GDI32.dll","ScriptBreak",4,fail_hresult},
     {K,"CreateFileMappingA",6,k_CreateFileMappingA}, {K,"OpenFileMappingA",3,k_OpenFileMappingA}, {K,"MapViewOfFile",5,k_MapViewOfFile},
     {K,"UnmapViewOfFile",1,k_UnmapViewOfFile}, {K,"WaitForMultipleObjects",4,k_WaitForMultipleObjects}, {K,"ReadDirectoryChangesW",8,k_ReadDirectoryChangesW},
     {K,"GetFileAttributesExA",3,k_GetFileAttributesExA}, {K,"Module32First",2,k_NoMore}, {K,"Module32Next",2,k_NoMore},

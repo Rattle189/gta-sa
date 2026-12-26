@@ -158,6 +158,58 @@ SFN(c_wcrtomb_s)                               /* (size_t *ret, char *dst, size_
 }
 
 /* ---- maths --------------------------------------------------------------- */
+static char *format_guest(const char *fmt, uint32_t va, int wide_default, size_t *len_out);
+#define MATH1(n) SFN(c_##n) { return_double(n(dbl(a))); return 0; }
+#define MATH2(n) SFN(c_##n) { return_double(n(dbl(a), dbl(a + 2))); return 0; }
+MATH1(acos) MATH1(asin) MATH1(atan) MATH1(ceil) MATH1(floor) MATH1(log) MATH1(log2)
+MATH2(atan2) MATH2(fmax) MATH2(fmin) MATH2(pow)
+SFN(c_lrint) { return (uint32_t)(int32_t)lrint(dbl(a)); }
+/* _dclass and _fdclass: the kind of a floating-point number, in the C runtime's own codes */
+static uint32_t fp_kind(double d) { int c = fpclassify(d); return c == FP_NAN ? 2 : c == FP_INFINITE ? 1 : c == FP_ZERO ? 0 : c == FP_SUBNORMAL ? (uint32_t)-2 : (uint32_t)-1; }
+SFN(c_dclass) { return (uint16_t)fp_kind(dbl(a)); }
+SFN(c_fdclass) { return (uint16_t)fp_kind(flt(a)); }
+SFN(c_calloc) { uint64_t n = (uint64_t)a[0] * a[1]; return n > 0x7fffffff ? 0 : G(lalloc(n ? n : 1, 1)); }
+SFN(c_recalloc)                                /* (block, count, size): realloc whose new part is zero */
+{
+    uint64_t n = (uint64_t)a[1] * a[2]; if (n > 0x7fffffff) return 0;
+    uint8_t *q = lalloc(n ? n : 1, 1);
+    if (q && a[0]) { size_t old = lsize(P(a[0])); memcpy(q, P(a[0]), old < n ? old : n); lfree(P(a[0])); }
+    return G(q);
+}
+SFN(c_isprint) { return a[0] >= 0x20 && a[0] < 0x7f; }
+SFN(c_strcspn) { return strcspn(P(a[0]), P(a[1])); }
+SFN(c_strrchr) { return G(strrchr(P(a[0]), (int)a[1])); }
+/* qsort(base, count, size, compare): the comparison is the caller's 32-bit routine, so the sorting is done here
+ * (a plain merge sort, which also keeps equal elements in order) and it is called for every pair. */
+static void sort_run(uint8_t *v, uint8_t *tmp, size_t n, size_t size, uint32_t cmp)
+{
+    if (n < 2) return;
+    size_t h = n / 2, i = 0, j = h, k = 0;
+    sort_run(v, tmp, h, size, cmp); sort_run(v + h * size, tmp, n - h, size, cmp);
+    while (i < h && j < n) {
+        int take_right = (int32_t)guest_call(cmp, 2, G(v + j * size), G(v + i * size)) < 0;
+        memcpy(tmp + k++ * size, v + (take_right ? j++ : i++) * size, size);
+    }
+    while (i < h) memcpy(tmp + k++ * size, v + i++ * size, size);
+    while (j < n) memcpy(tmp + k++ * size, v + j++ * size, size);
+    memcpy(v, tmp, n * size);
+}
+SFN(c_qsort)
+{
+    if (a[1] < 2 || !a[2]) return 0;
+    uint8_t *tmp = lalloc((size_t)a[1] * a[2], 0);
+    sort_run(P(a[0]), tmp, a[1], a[2], a[3]);
+    lfree(tmp);
+    return 0;
+}
+SFN(c_nt_vsnprintf)                            /* ntdll's _vsnprintf(buffer, count, format, arguments) */
+{
+    size_t n; char *s = format_guest(P(a[2]), a[3], 0, &n); uint32_t r = (uint32_t)n;
+    if (a[0] && a[1]) { size_t copy = n < a[1] ? n : a[1]; memcpy(P(a[0]), s, copy); if (copy < a[1]) ((char *)P(a[0]))[copy] = 0; }
+    if (n > a[1]) r = (uint32_t)-1;
+    free(s);
+    return r;
+}
 SFN(c_cos) { return_double(cos(dbl(a))); return 0; }
 SFN(c_sin) { return_double(sin(dbl(a))); return 0; }
 SFN(c_tan) { return_double(tan(dbl(a))); return 0; }
@@ -491,6 +543,11 @@ const struct import_def ucrt_defs[] = {
     {C,"wcstoul",-1,c_wcstoul}, {C,"wcstoull",-1,c_wcstoull}, {C,"_wtoi",-1,c_wtoi}, {C,"_wtoi64",-1,c_wtoi64},
     {C,"mbrtowc",-1,c_mbrtowc}, {C,"_mbtowc_l",-1,c_mbtowc_l}, {C,"mbrlen",-1,c_mbrlen}, {C,"mbsrtowcs",-1,c_mbsrtowcs},
     {C,"wcrtomb",-1,c_wcrtomb}, {C,"wcrtomb_s",-1,c_wcrtomb_s},
+    {C,"acos",-1,c_acos}, {C,"asin",-1,c_asin}, {C,"atan",-1,c_atan}, {C,"atan2",-1,c_atan2}, {C,"ceil",-1,c_ceil}, {C,"floor",-1,c_floor},
+    {C,"fmax",-1,c_fmax}, {C,"fmin",-1,c_fmin}, {C,"log",-1,c_log}, {C,"log2",-1,c_log2}, {C,"pow",-1,c_pow}, {C,"lrint",-1,c_lrint},
+    {C,"_dclass",-1,c_dclass}, {C,"_fdclass",-1,c_fdclass}, {C,"calloc",-1,c_calloc}, {C,"_recalloc",-1,c_recalloc},
+    {C,"isprint",-1,c_isprint}, {C,"strcspn",-1,c_strcspn}, {C,"strrchr",-1,c_strrchr}, {C,"qsort",-1,c_qsort},
+    {"ntdll.dll","_vsnprintf",-1,c_nt_vsnprintf},
     {C,"cos",-1,c_cos}, {C,"sin",-1,c_sin}, {C,"tan",-1,c_tan}, {C,"tanh",-1,c_tanh}, {C,"exp",-1,c_exp}, {C,"sqrt",-1,c_sqrt},
     {C,"_hypot",-1,c_hypot}, {C,"remainderf",-1,c_remainderf}, {C,"lround",-1,c_lround}, {C,"lroundf",-1,c_lroundf},
     {C,"llround",-1,c_llround}, {C,"__setusermatherr",-1,c_zero},
