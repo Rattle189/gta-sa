@@ -41,12 +41,24 @@ static char mods_dir[PATH_MAX] = "";         /* laid over the game folder: read 
 static void init_dirs(void)
 {
     if (*user_dir) return;
-    const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
-    if (xdg && *xdg) snprintf(user_dir, sizeof user_dir, "%s/sa-loader/Documents", xdg);
-    else snprintf(user_dir, sizeof user_dir, "%s/.local/share/sa-loader/Documents", home ? home : ".");
+    snprintf(user_dir, sizeof user_dir, "%s/Documents", loader_data_dir());
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", user_dir);
     for (char *c = tmp + 1; *c; c++) if (*c == '/') { *c = 0; mkdir(tmp, 0755); *c = '/'; }
     mkdir(tmp, 0755);
+    /* The game's "GTA San Andreas User Files" (saves, settings, gallery) lies in the user's real documents folder.
+     * The game reaches it through a link in its private Documents folder, so that it can write there and nowhere
+     * else in the user's documents. */
+    char link[PATH_MAX + 32], now[PATH_MAX]; const char *saves = loader_saves_dir(); struct stat st; ssize_t n;
+    snprintf(link, sizeof link, "%s/GTA San Andreas User Files", user_dir);
+    if (strcmp(link, saves)) {
+        snprintf(tmp, sizeof tmp, "%s", saves);
+        for (char *c = tmp + 1; *c; c++) if (*c == '/') { *c = 0; mkdir(tmp, 0755); *c = '/'; }
+        mkdir(tmp, 0755);
+        if ((n = readlink(link, now, sizeof now - 1)) >= 0) { now[n] = 0; if (strcmp(now, saves)) { unlink(link); if (symlink(saves, link)) LOG("saves: cannot link %s", link); } }
+        else if (lstat(link, &st)) { if (symlink(saves, link)) LOG("saves: cannot link %s (%s)", link, strerror(errno)); }
+        else if (!rmdir(link)) { if (symlink(saves, link)) LOG("saves: cannot link %s", link); }       /* an empty folder gives way */
+        else LOG("saves: %s is a folder with files in it, so it is used instead of %s", link, saves);
+    }
     snprintf(mods_dir, sizeof mods_dir, "%.*s/mods", (int)(strrchr(user_dir, '/') - user_dir), user_dir);
     mkdir(mods_dir, 0755);
     strcpy(vcwd, game_dir);
@@ -447,7 +459,7 @@ static int discord_connect(const char *win)
     return -1;
 }
 /* A status line of the user's own, for chosen hours of the day. Read from the file discord-status in the loader's
- * settings folder (~/.config/sa-loader), which does not exist unless the user makes it:
+ * settings folder (~/.config/gta_sa-linux), which does not exist unless the user makes it:
  *     text = what to show in place of the plugin's first status line
  *     from = 18:00        to = 06:00        (local to utc_offset; from after to runs past midnight; leave both out for always)
  *     utc_offset = +8     (hours; left out: the computer's own time zone)
@@ -455,8 +467,8 @@ static int discord_connect(const char *win)
 #define DISCORD_HANDLE ((void *)1)
 static int discord_override(char *text, size_t size)
 {
-    char path[PATH_MAX], line[512]; const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
-    if (xdg && *xdg) snprintf(path, sizeof path, "%s/sa-loader/discord-status", xdg); else snprintf(path, sizeof path, "%s/.config/sa-loader/discord-status", home ? home : ".");
+    char path[PATH_MAX], line[512];
+    snprintf(path, sizeof path, "%s/discord-status", loader_conf_dir());
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     int from = -1, to = -1, have_off = 0; double off = 0; *text = 0;

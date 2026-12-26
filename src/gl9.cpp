@@ -1319,7 +1319,7 @@ struct Direct3D : StubIDirect3D9 {
     HRESULT GetAdapterIdentifier(UINT, DWORD, D3DADAPTER_IDENTIFIER9 *id) override
     {
         memset(id, 0, 1100);                                 /* the 32-bit caller's structure ends 4 bytes before ours */
-        snprintf(id->Driver, sizeof id->Driver, "sa-loader OpenGL"); snprintf(id->Description, sizeof id->Description, "OpenGL 3.3 renderer"); snprintf(id->DeviceName, sizeof id->DeviceName, "\\\\.\\DISPLAY1");
+        snprintf(id->Driver, sizeof id->Driver, "gta_sa-linux OpenGL"); snprintf(id->Description, sizeof id->Description, "OpenGL 3.3 renderer"); snprintf(id->DeviceName, sizeof id->DeviceName, "\\\\.\\DISPLAY1");
         id->VendorId = 0x1002; id->DeviceId = 0x7300;
         return D3D_OK;
     }

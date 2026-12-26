@@ -126,8 +126,8 @@ SFN(d3d_GetAdapterIdentifier)
 {
     uint8_t *id = P(a[3]);
     memset(id, 0, 1100);
-    strcpy((char *)id, "sa-loader.dll");
-    strcpy((char *)id + 512, "sa-loader Direct3D 9 bridge (no renderer attached)");
+    strcpy((char *)id, "gta_sa-linux.dll");
+    strcpy((char *)id + 512, "gta_sa-linux Direct3D 9 bridge (no renderer attached)");
     strcpy((char *)id + 1024, "\\\\.\\DISPLAY1");
     *(uint32_t *)(id + 1064) = 0x1002;                      /* vendor */
     *(uint32_t *)(id + 1068) = 0x1;

@@ -1,4 +1,4 @@
-/* sa-loader: maps a 32-bit Windows PE image into a 64-bit Linux process,
+/* gta_sa-linux (once sa-loader): maps a 32-bit Windows PE image into a 64-bit Linux process,
  * binds its imports to host implementations, and runs it in a 32-bit
  * compatibility-mode code segment. */
 #define _GNU_SOURCE
@@ -544,8 +544,8 @@ static void memlog_start(void)
     const char *env = getenv("SA_MEMLOG"); char path[PATH_MAX];
     if (env && *env && strcmp(env, "1")) snprintf(path, sizeof path, "%s", env);
     else {
-        const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME"); char dir[PATH_MAX - 64]; struct tm tm; time_t now = time(NULL); localtime_r(&now, &tm);
-        if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/sa-loader", xdg); else snprintf(dir, sizeof dir, "%s/.local/share/sa-loader", home ? home : ".");
+        char dir[PATH_MAX - 64]; struct tm tm; time_t now = time(NULL); localtime_r(&now, &tm);
+        snprintf(dir, sizeof dir, "%s", loader_data_dir());
         snprintf(path, sizeof path, "%s/memlog-%04d%02d%02d-%02d%02d%02d.csv", dir, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     }
     FILE *out = fopen(path, "w");
@@ -728,8 +728,7 @@ static int exe_in(char *out, const char *dir)
 static const char *find_game(const char *given, int save)
 {
     static char game[PATH_MAX]; char conf[PATH_MAX], self[PATH_MAX] = "", buf[PATH_MAX + 32];
-    const char *home = getenv("HOME") ? getenv("HOME") : ".", *xdg = getenv("XDG_CONFIG_HOME");
-    if (xdg && *xdg) snprintf(conf, sizeof conf, "%s/sa-loader", xdg); else snprintf(conf, sizeof conf, "%s/.config/sa-loader", home);
+    snprintf(conf, sizeof conf, "%s", loader_conf_dir());
     if (given) {
         struct stat st;
         if (stat(given, &st)) return given;                   /* reported as missing later */
@@ -780,7 +779,7 @@ static void usage(const char *self, int code)
         "  -no-traffic-variety  let the game pick traffic cars its own way (the loader otherwise\n"
         "                       steers it away from models that are already on the road)\n"
         "  -memlog              write one line a second about the game's memory (address space, heap,\n"
-        "                       stacks, streaming, pools) to ~/.local/share/sa-loader/memlog-<time>.csv\n"
+        "                       stacks, streaming, pools) to ~/.local/share/gta_sa-linux/memlog-<time>.csv\n"
         "  -addrspace MB        keep the game inside MB megabytes of address space (2048 imitates a\n"
         "                       32-bit Windows; the default is 3840)\n"
         "  --check-mods         list what each plugin in the mods folder needs that the loader\n"
@@ -792,7 +791,8 @@ static void usage(const char *self, int code)
         "whose list also holds widescreen sizes and the screen's own. San Andreas 1.0 itself only\n"
         "accepts 4:3, 5:4, 5:3 and 16:10 sizes (1280x960, 1280x1024, 1280x800, 1680x1050 ...) and\n"
         "falls back to 800x600 with any other; a widescreen fix plugin lifts that.\n"
-        "Settings and saves are kept in ~/.local/share/sa-loader.\n"
+        "Saves are kept in \"GTA San Andreas User Files\" in your Documents folder, mods and logs in\n"
+        "~/.local/share/gta_sa-linux, small settings in ~/.config/gta_sa-linux.\n"
         "\n"
         "With thanks to Amelia, who tests everything first and breaks it best.\n", self);
     exit(code);

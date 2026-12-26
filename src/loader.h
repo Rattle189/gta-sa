@@ -107,6 +107,7 @@ int module_check_plugins(void);                            /* --check-mods: repo
 int import_available(const char *dll, const char *name);  /* 1 implemented, 0 a placeholder that stops the game, -1 unknown */
 int import_dll_known(const char *dll);                     /* the loader has its own implementation of this library */
 void loader_mods_dir(char *out, size_t size);
+const char *loader_data_dir(void), *loader_conf_dir(void), *loader_saves_dir(void);   /* dirs.c */
 int loader_find_file(const char *win_name, char *out, size_t size);
 uint32_t d3d9_bridge_create(uint32_t sdk_version);
 #ifdef __cplusplus

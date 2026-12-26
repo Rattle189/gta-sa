@@ -508,7 +508,7 @@ static int vulkan_level(bool *descriptor_indexing)
     int best = 0;
     if (create && destroy && enumerate && props) {
         struct { uint32_t type; const void *next; const char *name; uint32_t ver; const char *engine; uint32_t engine_ver, api; }
-            app = { 0, NULL, "sa-loader", 1, NULL, 0, (1u << 22) | (1u << 12) };          /* VkApplicationInfo, API 1.1 */
+            app = { 0, NULL, "gta_sa-linux", 1, NULL, 0, (1u << 22) | (1u << 12) };          /* VkApplicationInfo, API 1.1 */
         struct { uint32_t type; const void *next; uint32_t flags; const void *app; uint32_t nlayers; const void *layers; uint32_t next_; const void *exts; }
             info = { 1, NULL, 0, &app, 0, NULL, 0, NULL };                                   /* VkInstanceCreateInfo */
         void *inst = NULL, *devs[16]; uint32_t n = 16;
