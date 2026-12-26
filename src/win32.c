@@ -446,6 +446,63 @@ static int discord_connect(const char *win)
     if (!said++) LOG("Discord: not running, so a plugin's status display stays off");
     return -1;
 }
+/* A status line of the user's own, for chosen hours of the day. Read from the file discord-status in the loader's
+ * settings folder (~/.config/sa-loader), which does not exist unless the user makes it:
+ *     text = what to show in place of the plugin's first status line
+ *     from = 18:00        to = 06:00        (local to utc_offset; from after to runs past midnight; leave both out for always)
+ *     utc_offset = +8     (hours; left out: the computer's own time zone)
+ * Without the file, or outside the hours, what the plugin sends goes to Discord unchanged. */
+#define DISCORD_HANDLE ((void *)1)
+static int discord_override(char *text, size_t size)
+{
+    char path[PATH_MAX], line[512]; const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+    if (xdg && *xdg) snprintf(path, sizeof path, "%s/sa-loader/discord-status", xdg); else snprintf(path, sizeof path, "%s/.config/sa-loader/discord-status", home ? home : ".");
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int from = -1, to = -1, have_off = 0; double off = 0; *text = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *k = line + strspn(line, " \t"), *eq = strchr(k, '='); int h, m = 0;
+        if (*k == '#' || *k == ';' || !eq) continue;
+        char *v = eq + 1 + strspn(eq + 1, " \t"); v[strcspn(v, "\r\n")] = 0;
+        for (char *e = v + strlen(v); e > v && (e[-1] == ' ' || e[-1] == '\t'); ) *--e = 0;
+        if (!strncasecmp(k, "text", 4)) snprintf(text, size, "%s", v);
+        else if (!strncasecmp(k, "from", 4) && sscanf(v, "%d:%d", &h, &m) >= 1) from = h * 60 + m;
+        else if (!strncasecmp(k, "to", 2) && sscanf(v, "%d:%d", &h, &m) >= 1) to = h * 60 + m;
+        else if (!strncasecmp(k, "utc_offset", 10)) { off = atof(v); have_off = 1; }
+    }
+    fclose(f);
+    if (!*text) return 0;
+    if (from < 0 || to < 0 || from == to) return 1;
+    time_t now = time(NULL); struct tm tm; int t;
+    if (have_off) { now += (time_t)(off * 3600); gmtime_r(&now, &tm); } else localtime_r(&now, &tm);
+    t = tm.tm_hour * 60 + tm.tm_min;
+    return from < to ? (t >= from && t < to) : (t >= from || t < to);
+}
+/* One frame from a plugin to Discord: 4 bytes of kind, 4 of length, then JSON. In a SET_ACTIVITY frame the value of
+ * "details" is exchanged for the user's text when one applies. Returns 1 when it wrote the frame itself. */
+static int discord_write(int fd, const uint8_t *buf, uint32_t len)
+{
+    char text[200], esc[420]; uint32_t op, jl;
+    if (len < 8 || len > 60000) return 0;
+    memcpy(&op, buf, 4); memcpy(&jl, buf + 4, 4);
+    if (op != 1 || jl != len - 8 || !memmem(buf + 8, jl, "SET_ACTIVITY", 12)) return 0;
+    const char *key = "\"details\":\""; const uint8_t *d = memmem(buf + 8, jl, key, strlen(key));
+    if (!d || !discord_override(text, sizeof text)) return 0;
+    const uint8_t *v = d + strlen(key), *e = v, *end = buf + len;
+    while (e < end && *e != '"') e += (*e == '\\' && e + 1 < end) ? 2 : 1;
+    if (e >= end) return 0;
+    size_t n = 0;
+    for (const char *c = text; *c && n < sizeof esc - 8; c++) {
+        if (*c == '"' || *c == '\\') { esc[n++] = '\\'; esc[n++] = *c; }
+        else if ((unsigned char)*c < 0x20) n += snprintf(esc + n, 8, "\\u%04x", *c);
+        else esc[n++] = *c;
+    }
+    uint8_t out[61000]; uint32_t nl = (uint32_t)((v - buf - 8) + n + (end - e));
+    memcpy(out, &op, 4); memcpy(out + 4, &nl, 4);
+    memcpy(out + 8, buf + 8, v - buf - 8); memcpy(out + (v - buf), esc, n); memcpy(out + (v - buf) + n, e, end - e);
+    static int said; if (!said++) LOG("Discord: the status line is the one from your discord-status file for now");
+    return send(fd, out, 8 + nl, MSG_NOSIGNAL) == (ssize_t)(8 + nl);
+}
 FN(k_PeekNamedPipe)                          /* how much can be read without waiting; fails once the other side is gone */
 {
     struct handle *h = get_handle(a[0], H_FILE); int avail = 0;
@@ -463,7 +520,7 @@ FN(k_CreateFileA) {
     if (!strncasecmp(P(a[0]), "\\\\.\\pipe\\discord-ipc-", 21)) {
         int fd = discord_connect(P(a[0]));
         if (fd < 0) { set_err(2); return INVALID; }
-        return new_handle(H_FILE, fd, NULL);
+        return new_handle(H_FILE, fd, DISCORD_HANDLE);
     }
     host_path_ex(P(a[0]), path, (a[1] & 0x40000000u) != 0);
     int wr = (a[1] & 0x40000000u) != 0, fl = wr ? ((a[1] & 0x80000000u) ? O_RDWR : O_WRONLY) : O_RDONLY;
@@ -486,8 +543,9 @@ FN(k_WriteFile) {
         if (a[3]) *(uint32_t *)P(a[3]) = a[2];
         return 1;
     }
-    ssize_t n = write(h->fd, P(a[1]), a[2]);
-    if (n < 0) { set_err(5); return 0; }
+    if (h->obj == DISCORD_HANDLE && discord_write(h->fd, P(a[1]), a[2])) { if (a[3]) *(uint32_t *)P(a[3]) = a[2]; return 1; }
+    ssize_t n = h->obj == DISCORD_HANDLE ? send(h->fd, P(a[1]), a[2], MSG_NOSIGNAL) : write(h->fd, P(a[1]), a[2]);
+    if (n < 0) { set_err(h->obj == DISCORD_HANDLE ? 109 : 5); return 0; }
     if (a[3]) *(uint32_t *)P(a[3]) = n;
     return 1;
 }

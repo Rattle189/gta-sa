@@ -106,6 +106,10 @@ The mod's Discord status works the same way as on Windows: the pipe it opens,
 (Flatpak and Snap places included). `enabled = 0` under `[discord]` in `coop.ini` keeps it off, and
 without Discord running there is one line in the terminal and nothing else.
 
+A status line of your own for chosen hours: make the file `~/.config/sa-loader/discord-status` with
+`text = ...`, and optionally `from = 18:00`, `to = 06:00` and `utc_offset = +8`. During those hours the
+text takes the place of the mod's first status line. Without the file nothing is changed.
+
 ## Watching memory
 
 `-memlog` writes one line a second to `~/.local/share/sa-loader/memlog-<date>-<time>.csv` (or to the
