@@ -298,8 +298,8 @@ switch at all. `SA_NO_FSGSBASE=1` and `SA_NO_FAST_CALLS=1` turn these off.
 ## Notable fixes
 
 Places where `gta_sa` deliberately does more than pass the game's calls along, because the game or a
-mod would otherwise misbehave. Each is only applied when the expected instructions are found, says so
-in the terminal, and has a switch to turn it off.
+mod would otherwise misbehave. Each is only applied when the expected instructions are found and says so
+in the terminal; where there is a switch to turn it off, it is named.
 
 **Radio EQ.** The game puts two equaliser bands on the radio and stacks them: on a motorbike both cut
 the bass (about 20 dB at 80 Hz, fading out by 600 Hz), in a car both lift it slightly (about 3 dB).
