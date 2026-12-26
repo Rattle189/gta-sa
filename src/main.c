@@ -511,6 +511,52 @@ uint64_t loader_memstats_call(uint32_t *a)
     memcpy(P(a[0]), v, n);
     return n;
 }
+/* SA_PEDLOG=1: a count of the street pedestrians the game has made, by kind, with what decides whether one of
+ * them draws a weapon when a fight starts: who made it (the game's population code or a script), the random
+ * number it was given at birth, and whether it holds a weapon already. For finding out why armed pedestrians
+ * have become rare with some set of mods. Reads the game's memory only. */
+static void *pedlog_thread(void *arg)
+{
+    (void)arg;
+    static uint8_t seen[1024]; enum { KINDS = 5 }; static const char *kind_name[KINDS] = { "gang", "dealer", "criminal", "prostitute", "other" };
+    unsigned made[KINDS] = { 0 }, by_script[KINDS] = { 0 }, low200[KINDS] = { 0 }, low400[KINDS] = { 0 }, armed[KINDS] = { 0 }, pending[KINDS] = { 0 }, ticks = 0;
+    for (;;) {
+        usleep(250000);
+        uint32_t pool = *(uint32_t *)P(0xB74490);
+        if (!pool) continue;
+        uint32_t objs = ((uint32_t *)P(pool))[0], flags = ((uint32_t *)P(pool))[1]; int size = (int)((uint32_t *)P(pool))[2];
+        for (int i = 0; objs && flags && i < size && i < 1024; i++) {
+            uint8_t f = *(uint8_t *)P(flags + (uint32_t)i);
+            if (f & 0x80) { seen[i] = 0; continue; }
+            if (seen[i] == (uint8_t)(f | 0x80)) continue;
+            uint8_t *ped = P(objs + (uint32_t)i * 0x7C4); uint32_t type = *(uint32_t *)(ped + 0x598);
+            if (type < 2) { seen[i] = f | 0x80; continue; }                       /* the players */
+            if (!*(uint32_t *)(ped + 0x18)) continue;                              /* not drawn yet: look again next time */
+            seen[i] = f | 0x80;
+            int k = type >= 7 && type <= 16 ? 0 : type == 17 ? 1 : type == 20 ? 2 : type == 22 ? 3 : 4, has = 0;
+            unsigned seed = *(uint16_t *)(ped + 0x20) & 0x3ff;
+            for (int w = 1; w < 13; w++) if (*(uint32_t *)(ped + 0x5A0 + w * 0x1C)) has = 1;
+            made[k]++; by_script[k] += ped[0x484] == 2; low200[k] += seed < 200; low400[k] += seed < 400; armed[k] += has; pending[k] += *(uint32_t *)(ped + 0x710) != 0x37;
+        }
+        if (ticks == 239 && strchr(getenv("SA_PEDLOG"), '/')) {            /* a minute in: which parts of the game's code have plugins rewritten? */
+            char exe[PATH_MAX + 16]; snprintf(exe, sizeof exe, "%s/gta_sa.exe", game_dir);
+            FILE *in = fopen(exe, "rb"), *out = fopen(getenv("SA_PEDLOG"), "w"); enum { AT = 0x401000, OFF = 0x400, LEN = 0x456000 };
+            uint8_t *file = malloc(LEN);
+            if (in && out && !fseek(in, OFF, SEEK_SET) && fread(file, 1, LEN, in) == LEN) {
+                const uint8_t *mem = P(AT);
+                for (uint32_t i = 0; i < LEN; i++) if (mem[i] != file[i]) { uint32_t j = i; while (j < LEN && (mem[j] != file[j] || (j + 4 < LEN && memcmp(mem + j, file + j, 5)))) j++; fprintf(out, "%x %x\n", AT + i, AT + j); i = j; }
+            }
+            if (in) fclose(in);
+            if (out) fclose(out);
+            free(file);
+        }
+        if (++ticks % 40 == 0)
+            for (int k = 0; k < KINDS; k++)
+                LOG("pedestrians %-10s made %4u | by a script %3u | number under 200: %3u, under 400: %3u (of 1024) | armed when first seen %3u, weapon on its way %3u",
+                    kind_name[k], made[k], by_script[k], low200[k], low400[k], armed[k], pending[k]);
+    }
+    return NULL;
+}
 static void *memlog_thread(void *arg)
 {
     FILE *out = arg;
@@ -886,6 +932,7 @@ int main(int argc, char **argv)
         for (int i = first_guest_arg; i < argc; i++) n += sprintf(guest_cmdline + n, strchr(argv[i], ' ') || !*argv[i] ? " \"%s\"" : " %s", argv[i]);
     }
     if (memlog) memlog_start();
+    if (getenv("SA_PEDLOG")) { pthread_t t; pthread_create(&t, NULL, pedlog_thread, NULL); pthread_detach(t); }
     if (getenv("SA_PARENT_PID")) { pthread_t t; pthread_create(&t, NULL, watch_parent, (void *)(intptr_t)atoi(getenv("SA_PARENT_PID"))); pthread_detach(t); }
     unsetenv("SA_CMDLINE"); unsetenv("SA_GAME_DIR"); unsetenv("SA_PARENT_PID");
 
