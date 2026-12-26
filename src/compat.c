@@ -248,6 +248,35 @@ SFN(c_RaiseException)
     dump_recent_calls();
     abort();
 }
+/* A crash in the game or a plugin (a bad memory access, a division by zero) is an exception too. The loader's signal
+ * handler describes it the Windows way and sends the crashed thread here. The handlers on the thread's chain are
+ * asked first, exactly as for RaiseException: code that expects a read to fail guards it with one of those and
+ * carries on from there. When none takes it, the routine a crash reporter registered is called, and the program ends. */
+uint32_t unhandled_filter;                    /* SetUnhandledExceptionFilter's argument */
+static uint64_t fault_dispatch(uint32_t *a)   /* (record, context, exit code), all prepared on the thread's stack */
+{
+    static int faults;
+    struct exc_record *rec = P(a[0]); uint32_t *ctx = P(a[1]), *disp = exc_scratch(8), ptrs[2] = { a[0], a[1] }, code = a[2];
+    if (__atomic_add_fetch(&faults, 1, __ATOMIC_SEQ_CST) > 500) { LOG("fatal: crash after crash; ending"); _exit((int)code); }
+    for (uint32_t frame = teb()[0]; frame != CHAIN_END && frame; frame = *(uint32_t *)P(frame)) {
+        uint32_t handler = ((uint32_t *)P(frame))[1];
+        if ((uint32_t)guest_call(handler, 4, a[0], frame, a[1], G(disp)) == 0) {
+            LOG("fatal: a handler asked to carry on after the crash at %#x, which is not possible here", rec->address);
+            _exit((int)code);
+        }
+    }
+    if (unhandled_filter) {
+        uint32_t *gp = exc_scratch(8); gp[0] = ptrs[0]; gp[1] = ptrs[1];
+        LOG("handing the crash at %#x to the plugin that asked for crash reports", rec->address);
+        guest_call(unhandled_filter, 1, G(gp));
+        LOG("the crash report is done; ending");
+    }
+    (void)ctx;
+    _exit((int)code);
+}
+uint32_t loader_fault_entry(void) { static uint32_t at; if (!at) at = export_fn("loader", "crash dispatch", 0, fault_dispatch, NULL); return at; }
+SFN(c_SetUnhandledExceptionFilter) { uint32_t was = unhandled_filter; unhandled_filter = a[0]; return was; }
+
 SFN(c_RtlUnwind)
 {
     struct exc_record *rec = P(a[2]);
@@ -282,6 +311,69 @@ SFN(c_DebugBreak) { (void)a; LOG("a plugin asked for a debugger break; carrying 
 SFN(c_GetCurrentPackageId) { (void)a; return 15700; }                            /* "this program has no package identity" */
 SFN(c_GetLastActivePopup) { return a[0]; }
 
+/* ---- text comparison and date/time text ---- */
+static int wide_cmp(const uint16_t *x, int nx, const uint16_t *y, int ny, int nocase)
+{
+    if (nx < 0) for (nx = 0; x[nx]; nx++) ;
+    if (ny < 0) for (ny = 0; y[ny]; ny++) ;
+    for (int i = 0; i < nx && i < ny; i++) {
+        uint32_t c = x[i], d = y[i];
+        if (nocase) { if (c >= 'a' && c <= 'z') c -= 32; if (d >= 'a' && d <= 'z') d -= 32; }
+        if (c != d) return c < d ? 1 : 3;
+    }
+    return nx == ny ? 2 : nx < ny ? 1 : 3;                    /* 1 less, 2 equal, 3 greater, as documented */
+}
+SFN(c_CompareStringW) { return (uint32_t)wide_cmp(P(a[2]), (int)a[3], P(a[4]), (int)a[5], a[1] & 1); }
+SFN(c_CompareStringEx) { return (uint32_t)wide_cmp(P(a[2]), (int)a[3], P(a[4]), (int)a[5], a[1] & 1); }
+/* A date or time picture ("yyyy-MM-dd", "HH:mm:ss", text in 'quotes') filled in from a SYSTEMTIME, or from now. */
+static uint64_t format_time(uint32_t st_, uint32_t fmt_, uint32_t out_, uint32_t cch, const char *standard)
+{
+    uint16_t now[8]; const uint16_t *st = st_ ? P(st_) : now, *f = fmt_ ? P(fmt_) : NULL; char pic[128], text[256]; size_t o = 0;
+    if (!st_) { struct timespec t; struct tm tm; clock_gettime(CLOCK_REALTIME, &t); localtime_r(&t.tv_sec, &tm);
+        now[0] = (uint16_t)(tm.tm_year + 1900); now[1] = (uint16_t)(tm.tm_mon + 1); now[2] = (uint16_t)tm.tm_wday; now[3] = (uint16_t)tm.tm_mday;
+        now[4] = (uint16_t)tm.tm_hour; now[5] = (uint16_t)tm.tm_min; now[6] = (uint16_t)tm.tm_sec; now[7] = 0; }
+    if (f) { size_t i = 0; for (; f[i] && i < sizeof pic - 1; i++) pic[i] = f[i] < 128 ? (char)f[i] : '?'; pic[i] = 0; } else snprintf(pic, sizeof pic, "%s", standard);
+    for (const char *p = pic; *p && o < sizeof text - 8; ) {
+        int n = 1; while (p[n] == *p) n++;
+        unsigned v = 0; int field = 1;
+        switch (*p) {
+        case 'y': v = n >= 3 ? st[0] : st[0] % 100u; n = n >= 3 ? (n > 4 ? 4 : n) : n; break;
+        case 'M': v = st[1]; break;
+        case 'd': v = st[3]; break;
+        case 'H': v = st[4]; break;
+        case 'h': v = st[4] % 12 ? st[4] % 12 : 12; break;
+        case 'm': v = st[5]; break;
+        case 's': v = st[6]; break;
+        case 't': o += (size_t)snprintf(text + o, 4, "%s", st[4] < 12 ? (n > 1 ? "AM" : "A") : (n > 1 ? "PM" : "P")); p += n; continue;
+        case '\'': { const char *e = strchr(p + 1, '\''); size_t len = e ? (size_t)(e - p - 1) : strlen(p + 1);
+                     if (len > sizeof text - 8 - o) len = sizeof text - 8 - o;
+                     memcpy(text + o, p + 1, len); o += len; p = e ? e + 1 : p + 1 + len; continue; }
+        default: field = 0;
+        }
+        if (!field) { text[o++] = *p++; continue; }
+        o += (size_t)snprintf(text + o, 8, (*p == 'y' && n >= 3) ? "%04u" : n >= 2 ? "%02u" : "%u", v);
+        p += n;
+    }
+    text[o] = 0;
+    return put_wide(out_, cch, text);
+}
+SFN(c_GetTimeFormatW) { return format_time(a[2], a[3], a[4], a[5], "HH:mm:ss"); }
+SFN(c_GetDateFormatW) { return format_time(a[2], a[3], a[4], a[5], "yyyy-MM-dd"); }
+SFN(c_SystemTimeToTzSpecificLocalTime)                        /* (time zone or NULL, UTC time, local time out) */
+{
+    const uint16_t *u = P(a[1]); uint16_t *l = P(a[2]); struct tm tm = { 0 }, out;
+    tm.tm_year = u[0] - 1900; tm.tm_mon = u[1] - 1; tm.tm_mday = u[3]; tm.tm_hour = u[4]; tm.tm_min = u[5]; tm.tm_sec = u[6];
+    time_t t = timegm(&tm); localtime_r(&t, &out);
+    l[0] = (uint16_t)(out.tm_year + 1900); l[1] = (uint16_t)(out.tm_mon + 1); l[2] = (uint16_t)out.tm_wday; l[3] = (uint16_t)out.tm_mday;
+    l[4] = (uint16_t)out.tm_hour; l[5] = (uint16_t)out.tm_min; l[6] = (uint16_t)out.tm_sec; l[7] = u[7];
+    return 1;
+}
+/* ---- things that have no meaning here and say so in the documented way ---- */
+SFN(c_ShellExecuteA)                                          /* open a file or web page with the desktop: not done, the caller is told "not found" */
+{
+    LOG("a plugin wanted the desktop to open \"%s\"; that is not done", a[2] ? (char *)P(a[2]) : "");
+    return 2;
+}
 const struct import_def compat_defs[] = {
     {K,"lstrlenW",1,c_lstrlenW}, {K,"lstrcpyW",2,c_lstrcpyW}, {K,"lstrcmpA",2,c_lstrcmpA}, {K,"IsDBCSLeadByte",1,c_IsDBCSLeadByte}, {K,"IsDBCSLeadByteEx",2,c_IsDBCSLeadByte},
     {K,"GetVersion",0,c_GetVersion}, {K,"GetVersionExW",1,c_GetVersionExW}, {K,"VerSetConditionMask",4,c_VerSetConditionMask}, {K,"VerifyVersionInfoW",4,c_VerifyVersionInfoW},
@@ -304,8 +396,12 @@ const struct import_def compat_defs[] = {
     {K,"SetConsoleMode",2,c_one}, {K,"GetConsoleScreenBufferInfo",2,c_GetConsoleScreenBufferInfo}, {K,"WriteConsoleA",5,c_WriteConsoleA},
     {K,"GetHandleInformation",2,c_GetHandleInformation}, {K,"SetHandleInformation",3,c_one}, {K,"CancelIo",1,c_one},
     {K,"LockFile",5,c_one}, {K,"UnlockFile",5,c_one}, {K,"LockFileEx",6,c_one}, {K,"UnlockFileEx",5,c_one},
-    {K,"RaiseException",4,c_RaiseException}, {K,"RtlUnwind",4,c_RtlUnwind}, {"ntdll.dll","RtlUnwind",4,c_RtlUnwind},
+    {K,"RaiseException",4,c_RaiseException}, {K,"SetUnhandledExceptionFilter",1,c_SetUnhandledExceptionFilter}, {K,"RtlUnwind",4,c_RtlUnwind}, {"ntdll.dll","RtlUnwind",4,c_RtlUnwind},
     {K,"MulDiv",3,c_MulDiv}, {K,"Beep",2,c_one}, {K,"DebugBreak",0,c_DebugBreak}, {K,"SetThreadDescription",2,c_zero}, {K,"GetCurrentPackageId",2,c_GetCurrentPackageId},
+    {K,"CompareStringW",6,c_CompareStringW}, {K,"CompareStringEx",9,c_CompareStringEx}, {K,"GetTimeFormatW",6,c_GetTimeFormatW}, {K,"GetDateFormatW",6,c_GetDateFormatW},
+    {K,"SystemTimeToTzSpecificLocalTime",3,c_SystemTimeToTzSpecificLocalTime},
+    {"SHELL32.dll","ShellExecuteA",6,c_ShellExecuteA}, {"COMCTL32.dll","#17",0,c_zero}, {"COMCTL32.dll","InitCommonControls",0,c_zero},
+    {"USER32.dll","EndDialog",2,c_one}, {"USER32.dll","GetDlgItem",2,c_zero},
     {K,"WerRegisterRuntimeExceptionModule",2,c_zero}, {"USER32.dll","GetLastActivePopup",1,c_GetLastActivePopup},
 };
 const int compat_def_count = sizeof compat_defs / sizeof compat_defs[0];

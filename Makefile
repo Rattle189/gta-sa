@@ -4,7 +4,7 @@ DXVK = third_party/dxvk-native-3.1.1/usr
 PKG_DEPS = sdl3 freetype2 fontconfig
 LIBS ?= -lSDL3 -lvorbisfile $(shell pkg-config --libs freetype2 fontconfig)
 CFLAGS = $(shell pkg-config --cflags $(PKG_DEPS)) -O2 -g -march=x86-64 -mtune=generic -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-stack-protector -pthread
-OBJ = build/main.o build/dirs.o build/lowmem.o build/module.o build/winx.o build/bass.o build/ucrt.o build/net.o build/gdi.o build/compat.o build/gl9.o build/steam.o build/win32.o build/sync.o build/user.o build/com.o build/dx.o build/dsound.o build/vorbis.o build/dx9.o build/thunk.o
+OBJ = build/main.o build/dirs.o build/lowmem.o build/module.o build/winx.o build/bass.o build/ucrt.o build/net.o build/curl.o build/gdi.o build/compat.o build/gl9.o build/steam.o build/win32.o build/sync.o build/user.o build/com.o build/dx.o build/dsound.o build/vorbis.o build/dx9.o build/thunk.o
 
 # BUNDLE=0 leaves the DXVK libraries out of the program; it then looks for them in third_party beside itself.
 BUNDLE ?= 1

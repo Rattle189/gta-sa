@@ -247,6 +247,17 @@ SFN(k_MoveFileA)
     if (rename(from, to)) { set_err(2); return 0; }
     return 1;
 }
+SFN(k_MoveFileExA)                             /* flag 1: an existing file at the new name is replaced, which rename does anyway */
+{
+    char from[PATH_MAX * 2], to[PATH_MAX * 2];
+    if (!a[1]) return 1;                       /* "delete at the next restart": nothing to do */
+    if (!out_path(a[0], from) || !out_path(a[1], to)) return 0;
+    if (!(a[2] & 1) && !access(to, F_OK)) { set_err(183); return 0; }
+    if (rename(from, to)) { set_err(2); return 0; }
+    return 1;
+}
+SFN(u_GetWindowTextA) { const char *t = "GTA: San Andreas"; if (!a[1] || !a[2]) return 0; snprintf(P(a[1]), a[2], "%s", t); return strlen(P(a[1])); }
+SFN(u_IsClipboardFormatAvailable) { return (a[0] == 1 || a[0] == 13) && SDL_HasClipboardText(); }
 SFN(k_RemoveDirectoryA)
 {
     char path[PATH_MAX * 2];
@@ -914,6 +925,7 @@ const struct import_def extra_defs[] = {
     {U,"CharUpperW",1,u_CharUpperW}, {U,"IsCharAlphaW",1,u_IsCharAlphaW}, {U,"GetSystemMetrics",1,u_GetSystemMetrics},
     {U,"GetAsyncKeyState",1,u_GetKeyState}, {U,"GetCursorPos",1,u_GetCursorPos}, {U,"ScreenToClient",2,one},
     {U,"GetForegroundWindow",0,u_GetForegroundWindow}, {U,"PeekMessageW",5,u_PeekMessageA}, {U,"MapVirtualKeyW",2,u_MapVirtualKeyA},
+    {K,"MoveFileExA",3,k_MoveFileExA}, {U,"GetWindowTextA",3,u_GetWindowTextA}, {U,"IsClipboardFormatAvailable",1,u_IsClipboardFormatAvailable}, {U,"GetActiveWindow",0,u_GetForegroundWindow},
     {U,"OpenClipboard",1,one}, {U,"CloseClipboard",0,one}, {U,"EmptyClipboard",0,one}, {U,"GetClipboardData",1,u_GetClipboardData}, {U,"SetClipboardData",2,u_SetClipboardData},
     {U,"FlashWindowEx",1,zero}, {U,"GetKeyNameTextW",3,zero}, {U,"SetWindowTextW",2,one}, {U,"SystemParametersInfoW",4,zero},
     /* text and shape drawing into bitmaps: declined, so plugin-drawn text is missing */

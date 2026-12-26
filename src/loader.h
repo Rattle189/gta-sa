@@ -15,8 +15,8 @@ extern const struct import_def extra_defs[];   /* winx.c: what plugins need beyo
 extern const int extra_def_count;
 extern const struct import_def bass_defs[];    /* bass.c */
 extern const int bass_def_count;
-extern const struct import_def ucrt_defs[], net_defs[], gdi_defs[];   /* ucrt.c, net.c, gdi.c */
-extern const int ucrt_def_count, net_def_count, gdi_def_count;
+extern const struct import_def ucrt_defs[], net_defs[], gdi_defs[], curl_defs[];   /* ucrt.c, net.c, gdi.c */
+extern const int ucrt_def_count, net_def_count, gdi_def_count, curl_def_count;
 extern const struct import_def steam_defs[]; extern const int steam_def_count;   /* steam.c */
 int steam_bridge_available(const char *asked);
 void steam_notice(void);
@@ -35,6 +35,7 @@ extern uint32_t image_base, image_size;
 extern char game_dir[];
 uint64_t guest_call(uint32_t fn, int nargs, ...);
 uint32_t *teb(void);
+uint32_t loader_fault_entry(void);        /* compat.c: where a crashed thread continues */
 uint32_t import_stub_for(const char *dll, const char *name);
 uint32_t export_fn(const char *owner, const char *name, int nargs, import_fn fn, const void *ctx);
 const void *call_ctx(void);

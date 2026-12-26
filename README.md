@@ -179,10 +179,25 @@ how the co-op mod's server runs natively: put `coop-server` next to `coop-server
 stops it through its own stop signal (it receives SIGTERM) or by force (SIGKILL). Without the native
 file, or when it cannot start, the `.exe` runs as before and the terminal says why.
 
+## Crashes, crash reporters and plugins that download
+
+A crash in the game or a plugin is passed on the way Windows does it: first to the exception
+handlers the crashed code set up itself, then to the routine a crash reporter registered. Mod
+Loader writes its crash report (address, plugin, registers, stack) into `modloader/modloader.log`
+this way, and CrashInfo gets its turn.
+
+`libcurl.dll` is provided for plugins that fetch a file, such as CrashInfo's list of known crashes.
+The download is made by the system's curl, only over http or https, and each one is named in the
+terminal ("a plugin downloads ..."). `SA_NO_PLUGIN_DOWNLOADS=1` turns this off.
+
+A plugin that needs Microsoft's Visual C++ runtime as separate DLLs (`MSVCR100.dll`, `MSVCP140.dll`
+and the like) is left out with a line that names it; the game starts without it.
+
 ## Checking mods without starting the game
 
 `./gta_sa --check-mods` reads the import table of every
-`.asi` in the mods folder and its `scripts` folder, and every `.cleo` in `cleo`, and lists the
+`.asi`, `.cleo`, `.dll` and `.flt` in the mods folder and every folder below it (Mod Loader's and
+CLEO's included), and lists the
 Windows functions each one imports that the loader lacks. Nothing is loaded or run. A plugin with
 missing functions still loads; the game only stops if the plugin calls one. `src/compat.c` holds
 small functions that Visual C++ builds commonly import; it is the place to add more.

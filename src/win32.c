@@ -186,7 +186,8 @@ FN(k_GetCommandLineA) { static char *s; if (!s) s = lstrdup(loader_cmdline()); r
 FN(k_GetStartupInfoA) { memset(P(a[0]), 0, 68); *(uint32_t *)P(a[0]) = 68; return 0; }
 /* Libraries we provide ourselves get a token handle; their functions come from the import table. */
 /* dpnhpast is only probed for presence by the game's DirectX version check */
-static const char *const modules[] = { "ddraw", "dinput", "dinput8", "d3d8", "d3d9", "dsound", "dpnhpast", "steam_api", "user32", "kernel32" };
+static const char *const modules[] = { "ddraw", "dinput", "dinput8", "d3d8", "d3d9", "dsound", "dpnhpast", "steam_api", "user32", "kernel32",
+                                       "kernelbase", "advapi32", "shell32", "gdi32", "ole32", "winmm", "version", "shlwapi", "comctl32", "psapi", "ntdll" };
 #define STEAM_MOD 7
 #define NMOD (int)(sizeof modules / sizeof *modules)
 static uint32_t module_handle(const char *name, int loadable)
@@ -200,7 +201,8 @@ static uint32_t module_handle(const char *name, int loadable)
         steam_bridge_handle(0x7f000000u + (STEAM_MOD << 16));
         return 0x7f000000u + (STEAM_MOD << 16);
     }
-    for (int i = 0; i < NMOD - (loadable ? 2 : 0); i++)
+    (void)loadable;
+    for (int i = 0; i < NMOD; i++)
         if (!strcasecmp(base, modules[i])) {
             if (i == STEAM_MOD) { if (!steam_bridge_available(NULL)) return 0; steam_bridge_handle(0x7f000000u + (i << 16)); }
             return 0x7f000000u + (i << 16);
@@ -229,7 +231,8 @@ FN(k_LoadLibraryA)
     const char *nm = P(a[0]); size_t nl = strlen(nm);
     int steam = nl >= 13 && !strcasecmp(nm + nl - 13, "steam_api.dll");   /* the Windows Steam library cannot work here: never load it */
     if (!h && !steam && (h = module_load(P(a[0])))) how = "loaded from disk";
-    LOG("LoadLibraryA(\"%s\") -> %s", (char *)P(a[0]), h ? how : "not available");
+    if (trace || (h && strcmp(how, "provided by the loader")) || (!h && strncasecmp(nm, "api-ms-win-", 11) && strncasecmp(nm, "ext-ms-", 7)))      /* the api-ms-win-* names are probed by every C runtime and never exist here */
+        LOG("LoadLibraryA(\"%s\") -> %s", (char *)P(a[0]), h ? how : "not available");
     if (!h) set_err(126);
     return h;
 }
@@ -237,7 +240,10 @@ FN(k_GetProcAddress) {
     uint32_t i = (a[0] - 0x7f000000u) >> 16, r = 0; char dll[80], ord[16];
     const char *name = a[1] > 0xffff ? (char *)P(a[1]) : (snprintf(ord, sizeof ord, "#%u", a[1]), ord);
     if (module_is_loaded(a[0])) r = module_export(a[0], name);
-    else if (i < (uint32_t)NMOD) { snprintf(dll, sizeof dll, "%s.dll", modules[i]); r = import_stub_for(dll, name); }
+    else if (i < (uint32_t)NMOD) {
+        snprintf(dll, sizeof dll, "%s.dll", modules[i]); r = import_stub_for(dll, name);
+        if (!r && (!strcmp(modules[i], "kernelbase") || !strcmp(modules[i], "psapi") || !strcmp(modules[i], "ntdll"))) r = import_stub_for("kernel32.dll", name);   /* the same functions under another library's name */
+    }
     if (!r || trace) LOG("GetProcAddress(%#x, \"%s\") -> %#x", a[0], name, r);
     if (!r) set_err(127);
     return r; }
@@ -256,7 +262,7 @@ FN(k_OutputDebugStringW) { uint8_t b[1024]; const uint16_t *w = P(a[0]); int n =
 /* Debug builds of plugins check the heap as they go: ours has no Windows bookkeeping to check. */
 FN(k_HeapValidate) { return 1; }
 FN(k_HeapQueryInformation) { if (a[1] == 0 && a[2] && a[3] >= 4) { *(uint32_t *)P(a[2]) = 0; if (a[4]) *(uint32_t *)P(a[4]) = 4; return 1; } set_err(87); return 0; }
-FN(k_SetUnhandledExceptionFilter) { return 0; }
+FN(k_SetUnhandledExceptionFilter) { return 0; }   /* replaced by the one in compat.c */
 FN(k_SetErrorMode) { return 0; }
 FN(k_SetHandleCount) { return a[0]; }
 FN(k_GetStdHandle) { return 0; }

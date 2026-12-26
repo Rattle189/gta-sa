@@ -128,7 +128,7 @@ static const struct { const struct import_def *defs; const int *count; } def_tab
     { gdi_defs, &gdi_def_count },                           /* first: replaces the older GDI placeholders */
     { compat_defs, &compat_def_count },                     /* before the older tables, whose placeholders it replaces */
     { import_defs, &import_def_count }, { extra_defs, &extra_def_count }, { bass_defs, &bass_def_count },
-    { ucrt_defs, &ucrt_def_count }, { net_defs, &net_def_count }, { steam_defs, &steam_def_count },
+    { ucrt_defs, &ucrt_def_count }, { net_defs, &net_def_count }, { steam_defs, &steam_def_count }, { curl_defs, &curl_def_count },
 };
 static const char *def_dll(const char *dll) { return !strncasecmp(dll, "api-ms-win-crt-", 15) ? "ucrt" : dll; }
 static const struct import_def *find_def(const char *dll, const char *name)
@@ -619,6 +619,25 @@ static void on_fault(int sig, siginfo_t *si, void *uc_)
         for (int i = 0; i < 12; i++) fprintf(stderr, " %08x", sp[i]);
         fputc('\n', stderr);
         crash_details(g, sp);
+        /* Describe the crash the Windows way on the thread's own stack, a little below where it happened, and let
+         * the thread continue in the loader's dispatch routine (compat.c): handlers that guard the failing code get
+         * their turn, then a crash reporter plugin, then the program ends. */
+        if (g[REG_RSP] > 0x20000 && loader_fault_entry()) {
+            uint32_t esp = ((uint32_t)g[REG_RSP] - 0x2000) & ~15u, *rec = P(esp + 0x400), *ctx = P(esp + 0x500), *frame = P(esp);
+            memset(rec, 0, 80); memset(ctx, 0, 716);
+            rec[0] = sig == SIGFPE ? 0xC0000094u : sig == SIGILL ? 0xC000001Du : sig == SIGBUS ? 0xC0000006u : 0xC0000005u;
+            rec[3] = (uint32_t)g[REG_RIP];
+            if (sig == SIGSEGV) { rec[4] = 2; rec[5] = (g[REG_ERR] & 2) ? 1 : 0; rec[6] = (uint32_t)(uintptr_t)si->si_addr; }
+            ctx[0] = 0x10007;
+            ctx[35] = ctx[36] = ctx[37] = ctx[38] = 0x2b;                      /* gs fs es ds as a 32-bit Windows program has them */
+            ctx[39] = (uint32_t)g[REG_RDI]; ctx[40] = (uint32_t)g[REG_RSI]; ctx[41] = (uint32_t)g[REG_RBX]; ctx[42] = (uint32_t)g[REG_RDX];
+            ctx[43] = (uint32_t)g[REG_RCX]; ctx[44] = (uint32_t)g[REG_RAX]; ctx[45] = (uint32_t)g[REG_RBP]; ctx[46] = (uint32_t)g[REG_RIP];
+            ctx[47] = 0x23; ctx[48] = (uint32_t)g[REG_EFL]; ctx[49] = (uint32_t)g[REG_RSP]; ctx[50] = 0x2b;
+            frame[0] = 0; frame[1] = esp + 0x400; frame[2] = esp + 0x500; frame[3] = (uint32_t)(128 + sig);
+            g[REG_RIP] = loader_fault_entry(); g[REG_RSP] = esp;
+            if (sel) __asm__ volatile("mov %0, %%fs" : : "r"(sel));            /* the game's own thread block again, as it was at the crash */
+            return;
+        }
     }
     _exit(128 + sig);
 }
@@ -632,6 +651,7 @@ static void start_guest(void *unused)
 {
     for (uint32_t c = main_tls_callbacks; c && *(uint32_t *)P(c); c += 4) guest_call(*(uint32_t *)P(c), 3, image_base, 1, 0);
     if (!plain_program) { raise_game_limits(); module_load_plugins(); }
+    loader_fault_entry();                     /* made now, so that nothing has to be set up while handling a crash */
     LOG("entering guest entry point %#x in 32-bit mode", entry_point);
     uint64_t r = guest_call(entry_point, 0);
     LOG("guest entry point returned %#x", (uint32_t)r);

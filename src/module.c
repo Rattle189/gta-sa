@@ -218,6 +218,20 @@ uint32_t module_load_file(const char *path, const char *name)
     uint32_t imports = DIR_RVA(1), tls = DIR_RVA(9), delay = DIR_RVA(13), tls_callbacks = 0;
     free(f);
 
+    /* A plugin built against Microsoft's Visual C++ runtime as separate DLLs cannot work without those DLLs: every
+     * second thing it does goes through them. Say so and leave the plugin out, rather than let it stop the game. */
+    for (uint32_t d = base + imports; imports && R32(d, 12); d += 20) {
+        const char *dll = P(base + R32(d, 12)); char disk[PATH_MAX]; int ver = 0;
+        if (strncasecmp(dll, "msvcr", 5) && strncasecmp(dll, "msvcp", 5) && strncasecmp(dll, "vcruntime", 9) && strncasecmp(dll, "concrt", 6) && strncasecmp(dll, "mfc", 3) && strncasecmp(dll, "vcomp", 5)) continue;
+        if (!strcasecmp(dll, "msvcrt.dll") || find_module(dll) || import_dll_known(dll) || loader_find_file(dll, disk, sizeof disk)) continue;
+        for (const char *c = dll; *c && !ver; c++) if (*c >= '0' && *c <= '9') ver = atoi(c);
+        const char *year = ver == 80 ? "2005" : ver == 90 ? "2008" : ver == 100 ? "2010" : ver == 110 ? "2012" : ver == 120 ? "2013" : ver >= 140 ? "2015-2022" : "";
+        LOG("%s is NOT loaded: it needs %s from Microsoft's Visual C++ %s runtime, which is not part of this program."
+            " The game goes on without this plugin; a build of it that carries its own runtime would load.", name, dll, year);
+        nmods--;
+        pthread_mutex_unlock(&mod_lock);
+        return 0;
+    }
     for (uint32_t d = base + imports; imports && R32(d, 12); d += 20) {
         const char *dll = P(base + R32(d, 12));
         uint32_t ilt = base + (R32(d, 0) ? R32(d, 0) : R32(d, 16)), iat = base + R32(d, 16);
@@ -301,11 +315,11 @@ void module_load_plugins(void)
 
 /* ---- --check-mods: what does each plugin ask for that the loader cannot give? -------------
  * Only the import tables are read; nothing is loaded or run. */
-static char checked[64][64]; static int nchecked;
+static char checked[512][64]; static int nchecked;
 static int check_file(const char *path, const char *name, int depth)
 {
     for (int i = 0; i < nchecked; i++) if (!strcasecmp(checked[i], name)) return 0;
-    if (nchecked < 64) snprintf(checked[nchecked++], 64, "%s", name);
+    if (nchecked < 512) snprintf(checked[nchecked++], 64, "%s", name);
     uint8_t *f; size_t fsize;
     if (!read_file(path, &f, &fsize)) { printf("%*s%s: cannot be read\n", depth * 2, "", name); return 1; }
     uint32_t pe = fsize > 0x40 && F16(0) == 0x5a4d ? F32(0x3c) : 0, opt = pe + 24;
@@ -324,7 +338,7 @@ static int check_file(const char *path, const char *name, int depth)
     free(f);
 #define I32(o) ((uint64_t)(o) + 4 <= size ? *(uint32_t *)(img + (o)) : 0)
 #define ISTR(o) ((o) < size && memchr(img + (o), 0, size - (o)) ? (const char *)(img + (o)) : "?")
-    char lines[4096]; int used = 0; lines[0] = 0;
+    char lines[16384]; int used = 0; lines[0] = 0;
     for (; imp && I32(imp + 12); imp += 20) {
         const char *dll = ISTR(I32(imp + 12));
         uint32_t thunk = I32(imp) ? I32(imp) : I32(imp + 16);
@@ -354,14 +368,21 @@ static int check_file(const char *path, const char *name, int depth)
     free(img);
     return problems ? 1 : 0;
 }
-static int check_plugins_in(const char *dir, const char *ext, int *seen)
+/* Every .asi, .cleo, .dll and .flt below dir, however deep: Mod Loader and CLEO keep plugins in folders of their own. */
+static int check_plugins_in(const char *dir, const char *rel, int *seen)
 {
-    struct dirent **list; int n = scandir(dir, &list, NULL, by_name), bad = 0;
+    char here[PATH_MAX * 2]; snprintf(here, sizeof here, "%s%s%s", dir, *rel ? "/" : "", rel);
+    struct dirent **list; int n = scandir(here, &list, NULL, by_name), bad = 0;
     for (int i = 0; i < n; i++) {
-        const char *dot = strrchr(list[i]->d_name, '.');
-        if (dot && !strcasecmp(dot, ext)) {
-            char path[PATH_MAX * 2]; snprintf(path, sizeof path, "%s/%s", dir, list[i]->d_name);
-            (*seen)++; bad += check_file(path, list[i]->d_name, 0);
+        const char *name = list[i]->d_name, *dot = strrchr(name, '.'); char path[PATH_MAX * 3], sub[PATH_MAX * 2]; struct stat st;
+        snprintf(path, sizeof path, "%s/%s", here, name); snprintf(sub, sizeof sub, "%s%s%s", rel, *rel ? "/" : "", name);
+        if (strcmp(name, ".") && strcmp(name, "..") && !stat(path, &st)) {
+            if (S_ISDIR(st.st_mode)) bad += check_plugins_in(dir, sub, seen);
+            else if (dot && (!strcasecmp(dot, ".asi") || !strcasecmp(dot, ".cleo") || !strcasecmp(dot, ".dll") || !strcasecmp(dot, ".flt"))) {
+                int before = nchecked;
+                int r = check_file(path, name, 0);
+                if (nchecked != before) { (*seen)++; bad += r; if (*rel) printf("    (in %s)\n", rel); }
+            }
         }
         free(list[i]);
     }
@@ -370,12 +391,10 @@ static int check_plugins_in(const char *dir, const char *ext, int *seen)
 }
 int module_check_plugins(void)
 {
-    char dir[PATH_MAX], sub[PATH_MAX + 16]; loader_mods_dir(dir, sizeof dir);
+    char dir[PATH_MAX]; loader_mods_dir(dir, sizeof dir);
     int seen = 0, bad;
-    printf("Plugins in %s\n\n", dir);
-    bad = check_plugins_in(dir, ".asi", &seen);
-    snprintf(sub, sizeof sub, "%s/scripts", dir); bad += check_plugins_in(sub, ".asi", &seen);
-    snprintf(sub, sizeof sub, "%s/cleo", dir); bad += check_plugins_in(sub, ".cleo", &seen);
+    printf("Plugins in %s and the folders below it\n\n", dir);
+    bad = check_plugins_in(dir, "", &seen);
     if (!seen) printf("No plugins found. Put .asi files there or in its \"scripts\" folder.\n");
     else if (!bad) printf("\nAll %d plugins have what they import.\n", seen);
     else printf("\n%d of %d plugins import functions the loader lacks. Such a plugin still loads, and often\n"

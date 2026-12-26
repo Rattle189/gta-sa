@@ -83,13 +83,22 @@ static const struct com_method vwindow_methods[] = {
     { 9, "put_WindowStyle", 2, ms_Ok }, { 19, "put_Visible", 2, ms_Ok }, { 29, "put_Owner", 2, ms_Ok }, { 30, "get_Owner", 2, ms_Fail },   /* asked by a widescreen plugin; no movie window exists */
     { 31, "put_MessageDrain", 2, ms_Ok }, { 36, "put_FullScreenMode", 2, ms_Ok }, { 37, "SetWindowForeground", 2, ms_Ok },
     { 39, "SetWindowPosition", 5, ms_Ok },
+    /* the rest of the interface, so that a plugin asking about the movie window is told "no" instead of stopping the game */
+    { 7, "put_Caption", 2, ms_Ok }, { 8, "get_Caption", 2, ms_Fail }, { 10, "get_WindowStyle", 2, ms_Fail }, { 11, "put_WindowStyleEx", 2, ms_Ok }, { 12, "get_WindowStyleEx", 2, ms_Fail },
+    { 13, "put_AutoShow", 2, ms_Ok }, { 14, "get_AutoShow", 2, ms_Fail }, { 15, "put_WindowState", 2, ms_Ok }, { 16, "get_WindowState", 2, ms_Fail },
+    { 17, "put_BackgroundPalette", 2, ms_Ok }, { 18, "get_BackgroundPalette", 2, ms_Fail }, { 20, "get_Visible", 2, ms_Fail },
+    { 21, "put_Left", 2, ms_Ok }, { 22, "get_Left", 2, ms_Fail }, { 23, "put_Width", 2, ms_Ok }, { 24, "get_Width", 2, ms_Fail },
+    { 25, "put_Top", 2, ms_Ok }, { 26, "get_Top", 2, ms_Fail }, { 27, "put_Height", 2, ms_Ok }, { 28, "get_Height", 2, ms_Fail },
+    { 32, "get_MessageDrain", 2, ms_Fail }, { 33, "get_BorderColor", 2, ms_Fail }, { 34, "put_BorderColor", 2, ms_Ok }, { 35, "get_FullScreenMode", 2, ms_Fail },
+    { 38, "NotifyOwnerMessage", 5, ms_Ok }, { 40, "GetWindowPosition", 5, ms_Fail }, { 41, "GetMinIdealImageSize", 3, ms_Fail }, { 42, "GetMaxIdealImageSize", 3, ms_Fail },
+    { 43, "GetRestorePosition", 5, ms_Fail }, { 44, "HideCursor", 2, ms_Ok },
 };
 SFN(graph_QueryInterface)
 {
     uint32_t iid = *(uint32_t *)P(a[1]), obj = 0;
     if (iid == 0x56a868b1) obj = com_new("IMediaControl", mcontrol_methods, 4, 18, 0);
     else if (iid == 0x56a868b6 || iid == 0x56a868c0) obj = com_new("IMediaEventEx", mevent_methods, 4, 16, 0);
-    else if (iid == 0x56a868b4) obj = com_new("IVideoWindow", vwindow_methods, 8, 45, 0);
+    else if (iid == 0x56a868b4) obj = com_new("IVideoWindow", vwindow_methods, (int)(sizeof vwindow_methods / sizeof vwindow_methods[0]), 46, 0);
     else if (iid == 0x36b73880) obj = com_new("IMediaSeeking", no_methods, 0, 20, 0);
     *(uint32_t *)P(a[2]) = obj;
     if (!obj) LOG("filter graph: unknown interface {%08x-...} requested", iid);
