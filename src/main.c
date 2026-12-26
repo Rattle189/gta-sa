@@ -630,8 +630,36 @@ static void memlog_start(void)
     LOG("memory log: one line a second goes to %s", path);
     pthread_t t; pthread_create(&t, NULL, memlog_thread, out); pthread_detach(t);
 }
+/* ImVehFt 2.1.1 (the build whose emergency-light loop is at +0x57d3): its .eml files list the flashing lights of a
+ * model, and it expects that model to carry a "light_em" part for every one of them, as the vehicle models made for
+ * the mod do. For any other model of that id (the game's own, or an HD replacement) the list entries keep a null
+ * pointer, and the loop reads through it as soon as such a vehicle's siren is on. Leave that one light out and go on
+ * with the next. Returns 1 when the fault was this one. Runs before anything else in the handler: no library calls. */
+static int imvehft_light_guard(greg_t *g)
+{
+    static const uint8_t sig[] = { 0x8b,0x50,0x0c, 0x88,0x58,0x08, 0x8a,0x52,0x02, 0x88,0x50,0x09, 0x8b,0x70,0x0c, 0x38,0x5e,0x03 };
+    static int told;
+    uint32_t ip = (uint32_t)g[REG_RIP], off = ip & 0xffff, base = ip - off;
+    if ((g[REG_CSGSFS] & 0xffff) != 0x23 || (off != 0x57fb && off != 0x5804)) return 0;
+    if (off == 0x57fb ? g[REG_RDX] != 0 : g[REG_RSI] != 0) return 0;
+    const uint8_t *q = P(base + 0x57f5), *next = P(base + 0x5848);
+    for (unsigned i = 0; i < sizeof sig; i++) if (q[i] != sig[i]) return 0;
+    if (next[0] != 0x8b || next[1] != 0x15 || next[6] != 0x33 || next[7] != 0xdb || next[8] != 0x42) return 0;
+    g[REG_RIP] = base + 0x5848;                 /* "mov edx, [light counter] / xor ebx, ebx / inc edx": on to the next light */
+    if (!told) {
+        static const char msg[] = "[sa] ImVehFt: a vehicle with its siren on has no \"light_em\" parts for the lights its .eml file lists "
+            "(the model is not one made for ImVehFt). Those lights are left out instead of stopping the game; removing that model's "
+            ".eml from ImVehFt/eml stops this message.\n";
+        told = 1;
+        long r;                                 /* a bare system call: the C library's write() needs the host's FS base */
+        __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_write), "D"(2L), "S"(msg), "d"((long)(sizeof msg - 1)) : "rcx", "r11", "memory");
+        (void)r;
+    }
+    return 1;
+}
 static void on_fault(int sig, siginfo_t *si, void *uc_)
 {
+    if (sig == SIGSEGV && imvehft_light_guard(((ucontext_t *)uc_)->uc_mcontext.gregs)) return;
     /* FS may still be the guest selector, whose base is the TEB: restore the host TLS base first. */
     unsigned sel; uint64_t hostfs;
     __asm__ volatile("mov %%fs, %0" : "=r"(sel));
