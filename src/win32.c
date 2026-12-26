@@ -617,7 +617,7 @@ const struct import_def import_defs[] = {
     {K,"IsValidCodePage",1,k_IsValidCodePage}, {K,"IsValidLocale",2,k_IsValidLocale}, {K,"EnumSystemLocalesA",2,NULL},
     {K,"GetLocaleInfoA",4,k_GetLocaleInfoA}, {K,"GetLocaleInfoW",4,NULL}, {K,"GetCPInfo",2,k_GetCPInfo},
     {K,"GetDateFormatA",6,NULL}, {K,"GetTimeFormatA",6,NULL}, {K,"VirtualQuery",3,k_VirtualQuery},
-    {K,"GetTickCount",0,k_GetTickCount}, {K,"GetModuleHandleA",1,k_GetModuleHandleA}, {K,"GetProcAddress",2,k_GetProcAddress},
+    {K,"GetTickCount",0,k_GetTickCount}, {K,"sa_loader_memstats",2,loader_memstats_call}, {K,"GetModuleHandleA",1,k_GetModuleHandleA}, {K,"GetProcAddress",2,k_GetProcAddress},
     {K,"LoadLibraryA",1,k_LoadLibraryA}, {K,"FreeLibrary",1,k_FreeLibrary}, {K,"GetFileSize",2,k_GetFileSize},
     {K,"CloseHandle",1,k_CloseHandle}, {K,"LocalFree",1,k_LocalFree}, {K,"LocalAlloc",2,k_LocalAlloc},
     {K,"WaitForSingleObjectEx",3,k_WaitForSingleObject}, {K,"GetOverlappedResult",4,k_GetOverlappedResult}, {K,"WaitForSingleObject",2,k_WaitForSingleObject},

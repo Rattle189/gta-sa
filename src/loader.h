@@ -89,6 +89,7 @@ int loader_utf8_to_wide(const uint8_t *s, int n, uint16_t *d, int cap);
 int loader_wide_to_utf8(const uint16_t *s, int n, uint8_t *d, int cap);
 void module_main_tls(uint32_t tls_dir);       /* module.c: thread-local data of the main program */
 int d3d9_uses_opengl(void);                  /* dx9.cpp: decides the renderer on first call */
+uint64_t loader_memstats_call(uint32_t *a);     /* main.c: memory figures for plugins (kernel32!sa_loader_memstats) */
 void loader_frame_tick(void);                 /* main.c: once per presented frame, on the game's thread */
 void profile_report(void);                    /* main.c: SA_PROFILE sampling profiler */
 void loader_restart(void);                    /* start the loader again with the same arguments */

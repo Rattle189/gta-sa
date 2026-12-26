@@ -106,6 +106,25 @@ game, resident memory outside the game's range (the loader, DXVK and the graphic
 how deep the main stack and the deepest other stack have been, the game's streaming memory against
 its limit, pool use and free entity reference records.
 
+### On screen: memhud.asi
+
+`tools/memhud` is a small plugin that draws the same figures over the game: address space used, free and
+the largest free block, what is in RAM on the game's side and outside it (the loader, DXVK or OpenGL and
+the graphics driver), the loader's heap, the main stack, streaming memory against its limit, the game's
+pools and its free entity reference records. A line turns amber from 75 % and red from 90 %.
+
+    tools/memhud/build.sh
+    cp tools/memhud/memhud.asi tools/memhud/memhud.ini ~/.local/share/sa-loader/mods/scripts/
+
+F9 switches between everything, one line and hidden; `memhud.ini` changes the key, the place, the size and
+how often it reads. The text is drawn by the game itself during its HUD pass, so it is the same on DXVK and
+OpenGL, and it is absent wherever the game draws no HUD (menus, cutscenes). The same file runs on Windows
+with any ASI loader, where it reads Windows' own figures instead (address space, committed and reserved
+memory, working set), so the two can be compared side by side. It is for 1.0 US and switches itself off on
+any other exe. Under the loader it asks `sa_loader_memstats` (reached with `GetProcAddress` on
+`kernel32.dll`, see `src/main.c`), which any other plugin may use too. `selftest.c` beside it tries the
+plugin against a stand-in for the game.
+
 `-addrspace 2048` keeps everything for the game below 2048 MiB, which is what a 32-bit Windows gives
 an exe that is not large-address-aware. A mod set that only dies with this option runs out of
 address space, not of anything else. The default is 3840.

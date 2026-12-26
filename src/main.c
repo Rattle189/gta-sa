@@ -471,29 +471,53 @@ static uint32_t stack_touched(int i)                        /* bytes of a guest 
     for (uint32_t k = 0; k < pages; k++) n += vec[k] & 1;
     return n * 4096u;
 }
+/* One reading of where memory stands, in KiB: shared by the memory log and by what plugins may ask (sa_loader_memstats). */
+struct mem_sample { uint64_t limit, mapped, resident, free_, largest_free, heap, outside; uint32_t main_stack, other_stack; int threads; };
+static void mem_sample_take(struct mem_sample *m)
+{
+    /* the kernel's list of mappings with what is resident of each: below the limit is the game's side, above is ours, DXVK's and the driver's */
+    uint64_t low_map = 0, low_rss = 0, high_rss = 0, largest = 0, prev = 0x10000, limit = low_get_limit(), a = 0, b = 0;
+    FILE *f = fopen("/proc/self/smaps", "r"); char line[512];
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            unsigned long long x, y, kb;
+            if (sscanf(line, "%llx-%llx ", &x, &y) == 2 && strchr(line, '-') < strchr(line, ' ')) {
+                a = x; b = y;
+                if (a < limit) { if (a > prev && a - prev > largest) largest = a - prev; low_map += (b < limit ? b : limit) - a; if (b > prev) prev = b; }
+            } else if (sscanf(line, "Rss: %llu kB", &kb) == 1) { if (a < 0x100000000ull) low_rss += kb; else high_rss += kb; }
+        }
+        fclose(f);
+        if (prev < limit && limit - prev > largest) largest = limit - prev;
+    }
+    uint64_t mapped, live; low_stats(&mapped, &live);
+    int n = nguest_stacks;
+    m->main_stack = (n ? stack_touched(0) : 0) / 1024; m->other_stack = 0; m->threads = n;
+    for (int i = 1; i < n; i++) { uint32_t t = stack_touched(i) / 1024; if (t > m->other_stack) m->other_stack = t; }
+    m->limit = limit / 1024; m->mapped = low_map / 1024; m->resident = low_rss; m->free_ = (limit - 0x10000 - low_map) / 1024;
+    m->largest_free = largest / 1024; m->heap = live / 1024; m->outside = high_rss;
+}
+/* For plugins: GetProcAddress(GetModuleHandleA("kernel32.dll"), "sa_loader_memstats") gives this function here and
+ * nothing on Windows. stdcall (uint32_t *out, uint32_t bytes): fills as many 32-bit fields as fit, all sizes in KiB,
+ * and returns the bytes written. Reading the kernel's list takes a few milliseconds: call it once a second, not per frame.
+ * Fields: version (1), limit, mapped, resident, free, largest free block, loader heap, resident outside the game's
+ * range, main stack peak, deepest other stack peak, guest threads, renderer (0 DXVK, 1 OpenGL). */
+uint64_t loader_memstats_call(uint32_t *a)
+{
+    struct mem_sample m; mem_sample_take(&m);
+    uint32_t v[12] = { 1, (uint32_t)m.limit, (uint32_t)m.mapped, (uint32_t)m.resident, (uint32_t)m.free_, (uint32_t)m.largest_free, (uint32_t)m.heap,
+                       m.outside > 0xffffffffu ? 0xffffffffu : (uint32_t)m.outside, m.main_stack, m.other_stack, (uint32_t)m.threads, (uint32_t)(d3d9_uses_opengl() != 0) };
+    uint32_t n = a[1] < sizeof v ? a[1] & ~3u : sizeof v;
+    if (!a[0]) return 0;
+    memcpy(P(a[0]), v, n);
+    return n;
+}
 static void *memlog_thread(void *arg)
 {
     FILE *out = arg;
     fprintf(out, "seconds,low_mapped_mb,low_resident_mb,low_free_mb,low_largest_free_mb,low_limit_mb,loader_heap_mb,outside_resident_mb,total_resident_mb,"
                  "main_stack_kb,deepest_other_stack_kb,threads,streaming_used_mb,streaming_limit_mb,peds,vehicles,objects,tasks,events,references_free\n");
     for (;;) {
-        /* the kernel's list of mappings with what is resident of each: below the limit is the game's side, above is ours, DXVK's and the driver's */
-        uint64_t low_map = 0, low_rss = 0, high_rss = 0, largest = 0, prev = 0x10000, limit = low_get_limit(), a = 0, b = 0;
-        FILE *f = fopen("/proc/self/smaps", "r"); char line[512];
-        if (f) {
-            while (fgets(line, sizeof line, f)) {
-                unsigned long long x, y, kb;
-                if (sscanf(line, "%llx-%llx ", &x, &y) == 2 && strchr(line, '-') < strchr(line, ' ')) {
-                    a = x; b = y;
-                    if (a < limit) { if (a > prev && a - prev > largest) largest = a - prev; low_map += (b < limit ? b : limit) - a; if (b > prev) prev = b; }
-                } else if (sscanf(line, "Rss: %llu kB", &kb) == 1) { if (a < 0x100000000ull) low_rss += kb; else high_rss += kb; }
-            }
-            fclose(f);
-            if (prev < limit && limit - prev > largest) largest = limit - prev;
-        }
-        uint64_t mapped, live; low_stats(&mapped, &live);
-        uint32_t main_stack = nguest_stacks ? stack_touched(0) : 0, other = 0;
-        for (int i = 1; i < nguest_stacks; i++) { uint32_t t = stack_touched(i); if (t > other) other = t; }
+        struct mem_sample m; mem_sample_take(&m);
         uint32_t su = 0, sl = 0; int refs = -1; uint32_t used[5] = { 0 };
         if (image_base == 0x400000) {
             static const uint32_t pools[5] = { 0xB74490, 0xB74494, 0xB7449C, 0xB744A8, 0xB744AC };
@@ -507,8 +531,8 @@ static void *memlog_thread(void *arg)
             if (safe_read(0xBA1768, &r, 4)) while (r >= 0x10000 && refs <= reference_records && safe_read(r, &r, 4)) refs++;
         }
         fprintf(out, "%llu,%.1f,%.1f,%.1f,%.1f,%.0f,%.1f,%.1f,%.1f,%u,%u,%d,%.1f,%.1f,%u,%u,%u,%u,%u,%d\n",
-                (unsigned long long)(time(NULL) - start_time), low_map / 1048576.0, low_rss / 1024.0, (limit - 0x10000 - low_map) / 1048576.0, largest / 1048576.0, limit / 1048576.0,
-                live / 1048576.0, high_rss / 1024.0, (low_rss + high_rss) / 1024.0, main_stack / 1024, other / 1024, nguest_stacks,
+                (unsigned long long)(time(NULL) - start_time), m.mapped / 1024.0, m.resident / 1024.0, m.free_ / 1024.0, m.largest_free / 1024.0, m.limit / 1024.0,
+                m.heap / 1024.0, m.outside / 1024.0, (m.resident + m.outside) / 1024.0, m.main_stack, m.other_stack, m.threads,
                 su / 1048576.0, sl / 1048576.0, used[0], used[1], used[2], used[3], used[4], refs);
         fflush(out);
         sleep(1);
