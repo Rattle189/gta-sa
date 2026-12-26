@@ -411,6 +411,11 @@ static void setup_teb(uint32_t stack_top, uint32_t stack_bottom)
     t[8] = getpid(); t[9] = syscall(SYS_gettid);
     t[12] = G(peb);
     peb[2] = image_base;
+    {   /* PEB+0x10: the process parameters. Newer C runtimes read a flag word in it when a thread starts; an empty block will do. */
+        static uint32_t params;
+        if (!params) params = G(low_map(0x1000, 0));
+        peb[4] = params;
+    }
     *(uint64_t *)((char *)t + 0x1000) = hostfs;
     struct user_desc d = { .entry_number = __atomic_fetch_add(&next_ldt, 1, __ATOMIC_RELAXED),
                            .base_addr = G(t), .limit = 0xfffff, .seg_32bit = 1,

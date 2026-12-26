@@ -547,6 +547,10 @@ static void pick_renderer()
     if (picked) return;
     picked = true;
     if (opt.opengl || getenv("SA_OPENGL")) { use_gl = true; LOG("drawing with the loader's own OpenGL renderer, as asked"); return; }
+    /* DXVK refuses a device reset (a change of resolution, or alt-tab on Windows) while any object that a reset
+     * destroys is still held. Windows' own Direct3D lets such a reset through, and plugins that draw overlays
+     * hold a state block across the frame in which another plugin resets. Ask DXVK to do as Windows does. */
+    setenv("DXVK_CONFIG", "d3d9.countLosableResources = False", 0);
     char self[PATH_MAX] = "";
     ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
     std::string base = std::string(n > 0 ? dirname(self) : ".") + "/third_party/";

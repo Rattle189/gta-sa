@@ -65,6 +65,11 @@ uint32_t module_find(const char *name) { struct module *m = find_module(name); r
 int module_is_loaded(uint32_t base) { return module_at(base) != NULL; }
 const char *module_file_name(uint32_t base) { struct module *m = module_at(base); return m ? (m->rel[0] ? m->rel : m->name) : NULL; }
 /* The library whose code contains this address, for diagnostics. */
+const char *module_rel_at(uint32_t addr)       /* the game-relative Windows path of the library whose code holds addr */
+{
+    for (int i = 0; i < nmods; i++) if (addr >= mods[i].base && addr - mods[i].base < mods[i].size) return mods[i].rel[0] ? mods[i].rel : mods[i].name;
+    return NULL;
+}
 const char *module_containing(uint32_t addr, uint32_t *offset)
 {
     for (int i = 0; i < nmods; i++)

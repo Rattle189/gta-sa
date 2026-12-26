@@ -463,12 +463,26 @@ static int is_png(const char *host_file)
     size_t n = fread(sig, 1, 8, f); fclose(f);
     return n == 8 && !memcmp(sig, "\x89PNG\r\n\x1a\n", 8);
 }
+static __thread uint32_t tex_caller;
 SFN(x_CreateTextureFromFileExA)                /* (device, file, width, height, mips, usage, format, pool, filter, mip filter, colour key, info, palette, out) */
 {
-    char host[PATH_MAX * 2]; loader_host_path(P(a[1]), host, 0);
+    char host[PATH_MAX * 2], *full = NULL; const char *name = P(a[1]); struct stat st; uint32_t file_arg = a[1];
+    loader_host_path(name, host, 0);
+    if (stat(host, &st)) {                     /* "resources/x" from a plugin means the plugin's own folder (see CreateFileA) */
+        const char *rel = module_rel_at(tex_caller ? tex_caller : a[-1]), *cut = rel ? strrchr(rel, '\\') : NULL;
+        if (cut && *name && name[0] != '\\' && name[0] != '/' && name[1] != ':') {
+            full = lalloc(PATH_MAX, 0); snprintf(full, PATH_MAX, "C:\\GTASA\\%.*s\\%s", (int)(cut - rel), rel, name);
+            loader_host_path(full, host, 0); file_arg = G(full);
+        }
+    }
     uint32_t mem = real_d3dx("D3DXCreateTextureFromFileInMemoryEx"), file = real_d3dx("D3DXCreateTextureFromFileExA"), size = 0;
-    if (!mem || !file) { if (a[13]) *(uint32_t *)P(a[13]) = 0; return 0x80004005u; }
-    if (!is_png(host)) return (uint32_t)guest_call(file, 14, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+    if (!mem || !file) { if (a[13]) *(uint32_t *)P(a[13]) = 0; if (full) lfree(full); return 0x80004005u; }
+    if (!is_png(host)) {
+        uint32_t r = (uint32_t)guest_call(file, 14, a[0], file_arg, a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+        if (full) lfree(full);
+        return r;
+    }
+    if (full) lfree(full);
     uint8_t *dds = png_as_dds(host, &size);
     if (!dds) { LOG("the PNG texture %s could not be read", (char *)P(a[1])); if (a[13]) *(uint32_t *)P(a[13]) = 0; return 0x80004005u; }
     uint32_t r = (uint32_t)guest_call(mem, 15, a[0], G(dds), size, a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
@@ -478,7 +492,8 @@ SFN(x_CreateTextureFromFileExA)                /* (device, file, width, height, 
 SFN(x_CreateTextureFromFileA)                  /* (device, file, out): the same with every setting at "default" */
 {
     uint32_t b[14] = { a[0], a[1], 0xffffffffu, 0xffffffffu, 0xffffffffu, 0, 0, 1, 0xffffffffu, 0xffffffffu, 0, 0, 0, a[2] };
-    return x_CreateTextureFromFileExA(b);
+    tex_caller = a[-1]; uint64_t r = x_CreateTextureFromFileExA(b); tex_caller = 0;
+    return r;
 }
 SFN(x_CreateEffectFromResource)
 {

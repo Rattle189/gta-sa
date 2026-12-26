@@ -533,6 +533,7 @@ FN(k_PeekNamedPipe)                          /* how much can be read without wai
     if (a[5]) *(uint32_t *)P(a[5]) = 0;
     return 1;
 }
+static __thread uint32_t file_caller;       /* who called CreateFileW, which passes the work on to CreateFileA */
 FN(k_CreateFileA) {
     char path[PATH_MAX * 2];
     if (!strncasecmp(P(a[0]), "\\\\.\\pipe\\discord-ipc-", 21)) {
@@ -551,6 +552,17 @@ FN(k_CreateFileA) {
         case 4: fl |= O_CREAT; break; case 5: fl |= O_TRUNC; break;
     }
     int fd = open(path, fl | O_CLOEXEC, 0644);
+    /* A plugin that asks for "resources/x" means the folder it lies in, when there is no such file in the game folder.
+     * (Mod Loader arranges the same for plugins in its folders by patching their imports, which does not catch every call.) */
+    if (fd < 0 && !wr && errno == ENOENT) {
+        const char *name = P(a[0]), *rel = module_rel_at(file_caller ? file_caller : a[-1]), *cut = rel ? strrchr(rel, '\\') : NULL;
+        if (cut && *name && name[0] != '\\' && name[0] != '/' && name[1] != ':' && strncmp(name, "..", 2)) {
+            char win[PATH_MAX]; snprintf(win, sizeof win, VROOT "\\%.*s\\%s", (int)(cut - rel), rel, name);
+            host_path_ex(win, path, 0);
+            fd = open(path, fl | O_CLOEXEC, 0644);
+            if (fd < 0) errno = ENOENT;
+        }
+    }
     if (trace || (fd < 0 && wr)) LOG("CreateFileA(\"%s\") -> %s", (char *)P(a[0]), fd < 0 ? strerror(errno) : path);
     if (fd < 0) { set_err(errno == EEXIST ? 80 : 2); return INVALID; }
     return new_handle(H_FILE, fd, NULL);
@@ -607,7 +619,7 @@ FN(k_GetFinalPathNameByHandleW)
 FN(k_CreateFileW) { const uint16_t *w = P(a[0]); size_t n = 0; while (w[n]) n++;
                     char *name = lalloc(n + 1, 0); for (size_t k = 0; k <= n; k++) name[k] = w[k] < 0x80 ? (char)w[k] : '?';
                     uint32_t args[7]; memcpy(args, a, sizeof args); args[0] = G(name);
-                    uint64_t r = k_CreateFileA(args); lfree(name); return r; }
+                    file_caller = a[-1]; uint64_t r = k_CreateFileA(args); file_caller = 0; lfree(name); return r; }
 FN(k_DeleteFileA) { char path[PATH_MAX * 2]; host_path(P(a[0]), path);
                     if (!writable(path) || unlink(path)) { set_err(writable(path) ? 2 : 5); return 0; }
                     return 1; }
