@@ -171,6 +171,14 @@ SetLastError, TlsGetValue, TlsSetValue) are plain 32-bit code with no switch at 
 `SA_NO_FSGSBASE=1` and `SA_NO_FAST_CALLS=1` turn these off; `SA_FPS=1 SA_PROFILE=1` logs the frame
 rate and where the time goes every five seconds.
 
+## A plugin's helper programs
+
+When a plugin starts `name.exe` and an executable file `name` (no ending) lies beside it, that Linux
+program is started instead, with the Windows paths in its arguments turned into real ones. This is
+how the co-op mod's server runs natively: put `coop-server` next to `coop-server.exe`. The plugin
+stops it through its own stop signal (it receives SIGTERM) or by force (SIGKILL). Without the native
+file, or when it cannot start, the `.exe` runs as before and the terminal says why.
+
 ## Checking mods without starting the game
 
 `./gta_sa --check-mods` reads the import table of every

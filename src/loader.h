@@ -80,7 +80,8 @@ uint32_t com_new(const char *iface, const struct com_method *methods, int count,
 struct options { int fullscreen, width, height, depth, reverb, opengl, fps; };   /* reverb: percent + 1, so 0 still means "not given" */
 extern struct options opt;
 void loader_state_path(char *out, size_t size, const char *name);
-uint32_t sync_process_handle(int pid);        /* sync.c: child processes */
+uint32_t sync_process_handle(int pid, int native);
+uint32_t sync_process_ended(uint32_t exit_code);        /* sync.c: child processes */
 int sync_process_pid(uint32_t h);
 int sync_process_stop(uint32_t h);
 extern char guest_exe_name[];                 /* main.c: the program's name inside its folder, e.g. gta_sa.exe */

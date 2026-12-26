@@ -5,6 +5,8 @@
 #include "loader.h"
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/wait.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <SDL3/SDL.h>
 #include <ctype.h>
@@ -23,7 +25,7 @@
 #define SFN(name) static uint64_t name(uint32_t *a)
 #include <pthread.h>
 FN(k_WaitForSingleObject);
-FN(k_GetExitCodeProcess); FN(k_LoadLibraryA); FN(k_GetModuleHandleA); FN(k_GetModuleFileNameA); FN(k_CreateSemaphoreA); FN(k_InitializeCriticalSection);
+FN(k_GetExitCodeProcess); FN(k_OpenEventW); FN(k_LoadLibraryA); FN(k_GetModuleHandleA); FN(k_GetModuleFileNameA); FN(k_CreateSemaphoreA); FN(k_InitializeCriticalSection);
 FN(k_FindFirstFileA); FN(k_DeleteFileA); FN(k_CreateDirectoryA); FN(k_SetEvent); FN(u_GetKeyState); FN(u_GetForegroundWindow); FN(u_GetCursorPos); FN(u_PeekMessageA); FN(u_MapVirtualKeyA); FN(k_GetTickCount); FN(k_TlsAlloc); FN(k_TlsGetValue); FN(k_TlsSetValue); FN(k_TlsFree); FN(k_GetSystemTimeAsFileTime); FN(k_CreateEventA); FN(k_CreateFileW); FN(k_GetFileAttributesA); FN(k_FindNextFileA); FN(k_GetCurrentDirectoryA); FN(k_SetCurrentDirectoryA); FN(k_GetFullPathNameA); FN(k_LCMapStringW); FN(k_GetCommandLineA); FN(u_GetWindowLongA); FN(u_SetWindowLongA); FN(u_SendMessageA);
 
 SFN(zero) { return 0; }
@@ -604,6 +606,70 @@ SFN(m_no_device) { (void)a; return 2; }       /* MMSYSERR_BADDEVICEID: no microp
 
 
 
+/* ---- a native Linux program in place of a Windows one --------------------------------------
+ * When a plugin starts NAME.exe and an executable file NAME lies beside it, that Linux program is started instead,
+ * so a plugin can ship one helper for each system and stay the same itself. The command line is split the way
+ * Windows programs split theirs, and arguments that are Windows paths (C:\..., also after an =) become host paths.
+ * Returns the process id, or 0 when there is no native file or it could not be started. */
+static pid_t start_native(const char *exe_host, const char *cmd, const char *cwd_host)
+{
+    char native[PATH_MAX]; struct stat st; size_t n = strlen(exe_host);
+    if (n < 5 || strcasecmp(exe_host + n - 4, ".exe")) return 0;
+    snprintf(native, sizeof native, "%.*s", (int)(n - 4), exe_host);
+    if (stat(native, &st) || !S_ISREG(st.st_mode)) return 0;
+    if (access(native, X_OK)) { LOG("%s is there but is not marked executable (chmod +x), so the Windows one is used", native); return 0; }
+    /* split: spaces separate, "..." keeps spaces, \" is a quote; the first piece is the program */
+    char **argv = malloc(sizeof *argv * (strlen(cmd) / 2 + 3)); int argc = 0; const char *s = cmd;
+    while (*s) {
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s) break;
+        char *arg = malloc(strlen(s) + 1), *o = arg; int quoted = 0;
+        for (; *s && (quoted || (*s != ' ' && *s != '\t')); s++) {
+            if (*s == '\\' && s[1] == '"') { *o++ = '"'; s++; }
+            else if (*s == '"') quoted = !quoted;
+            else *o++ = *s;
+        }
+        *o = 0;
+        if (argc) {                                             /* a Windows path, alone or after "name=" */
+            char *v = arg, *eq = strchr(arg, '=');
+            if (eq && eq[1] && eq[2] == ':' && (eq[3] == '\\' || eq[3] == '/')) v = eq + 1;
+            if (v[0] && v[1] == ':' && (v[2] == '\\' || v[2] == '/')) {
+                char host[PATH_MAX], *full; loader_host_path(v, host, 0);
+                if (access(host, F_OK)) loader_host_path(v, host, 1);      /* not there yet: where it would be written */
+                if (asprintf(&full, "%.*s%s", (int)(v - arg), arg, host) > 0) { free(arg); arg = full; }
+            }
+        }
+        argv[argc++] = arg;
+    }
+    if (!argc) { free(argv); return 0; }
+    free(argv[0]); argv[0] = strdup(native); argv[argc] = NULL;
+    int fail[2]; if (pipe2(fail, O_CLOEXEC)) fail[0] = fail[1] = -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);                       /* the helper ends when the game does */
+        if (cwd_host && *cwd_host && chdir(cwd_host)) { }
+        unsetenv("LD_PRELOAD");
+        execv(native, argv);
+        int e = errno; if (write(fail[1], &e, sizeof e)) { }
+        _exit(127);
+    }
+    if (fail[1] >= 0) close(fail[1]);
+    int e = 0, started = pid > 0 && (fail[0] < 0 || read(fail[0], &e, sizeof e) <= 0);
+    if (fail[0] >= 0) close(fail[0]);
+    if (started) {                                              /* started, but a program whose libraries are missing ends at once with 127 */
+        int status; usleep(150000);
+        if (waitpid(pid, &status, WNOHANG) == pid) {
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 127) { started = 0; e = ENOEXEC; pid = -1; }
+            else { for (int i = 0; i < argc; i++) free(argv[i]); free(argv); return -(WIFEXITED(status) ? WEXITSTATUS(status) : 1) - 1000; }   /* ran and ended already */
+        }
+    } else if (pid > 0) waitpid(pid, NULL, 0);
+    if (!started) LOG("%s could not be started (%s), so the Windows one is used", native, strerror(e ? e : ECHILD));
+    else { LOG("started the Linux program %s as process %d", native, (int)pid); for (int i = 1; i < argc; i++) LOG("  argument %s", argv[i]); }
+    for (int i = 0; i < argc; i++) free(argv[i]);
+    free(argv);
+    return started ? pid : 0;
+}
+
 /* ---- starting another Windows program: a second copy of the loader runs it ---- */
 SFN(k_CreateProcessW)                          /* (app, cmdline, ..., cwd, startup info, process info out) */
 {
@@ -618,6 +684,18 @@ SFN(k_CreateProcessW)                          /* (app, cmdline, ..., cwd, start
     win[o] = 0;
     loader_host_path(win, host, 0);
     if (access(host, R_OK)) { LOG("CreateProcess: %s is not there", win); free(cmd); set_err(2); return 0; }
+    {
+        char cwd[PATH_MAX] = "", cwin[520]; size_t c = 0;
+        if (a[7]) { const uint16_t *w = P(a[7]); for (; w[c] && c < 519; c++) cwin[c] = (char)w[c]; cwin[c] = 0; loader_host_path(cwin, cwd, 0); }
+        else { snprintf(cwd, sizeof cwd, "%s", host); char *sl = strrchr(cwd, '/'); if (sl) *sl = 0; }
+        pid_t np = start_native(host, cmd, cwd);
+        if (np) {
+            uint32_t *pi = P(a[9]); free(cmd);
+            if (np < 0) { pi[0] = sync_process_ended((uint32_t)(-np - 1000)); pi[1] = 0; pi[2] = pi[3] = 0; return 1; }   /* it ran and has ended */
+            pi[0] = sync_process_handle(np, 1); pi[1] = 0; pi[2] = pi[3] = (uint32_t)np;
+            return 1;
+        }
+    }
     char *env_cmd, *env_dir, *env_parent; int n = 0;
     if (asprintf(&env_cmd, "SA_CMDLINE=%s", cmd) < 0 || asprintf(&env_dir, "SA_GAME_DIR=%s", game_dir) < 0 ||
         asprintf(&env_parent, "SA_PARENT_PID=%d", (int)getpid()) < 0) { free(cmd); set_err(8); return 0; }   /* the helper ends when the game does */
@@ -635,7 +713,7 @@ SFN(k_CreateProcessW)                          /* (app, cmdline, ..., cwd, start
     LOG("started %s as process %d", cmd, (int)pid);
     free(cmd);
     uint32_t *pi = P(a[9]);
-    pi[0] = sync_process_handle(pid); pi[1] = 0; pi[2] = pi[3] = (uint32_t)pid;
+    pi[0] = sync_process_handle(pid, 0); pi[1] = 0; pi[2] = pi[3] = (uint32_t)pid;
     return 1;
 }
 SFN(k_GetProcessId) { int pid = sync_process_pid(a[0]); return pid ? (uint32_t)pid : (uint32_t)getpid(); }
@@ -825,7 +903,7 @@ const struct import_def extra_defs[] = {
     {"dbghelp.dll","SymCleanup",1,k_SymCleanup}, {"dbghelp.dll","SymSetOptions",1,k_SymSetOptions},
     {K,"CreateToolhelp32Snapshot",2,k_Snapshot}, {K,"Thread32First",2,k_Thread32First}, {K,"Thread32Next",2,k_NoMore},
     {K,"Module32FirstW",2,k_NoMore}, {K,"Module32NextW",2,k_NoMore}, {K,"Process32FirstW",2,k_NoMore}, {K,"Process32NextW",2,k_NoMore},
-    {K,"OpenThread",3,k_declined}, {K,"OpenProcess",3,k_declined}, {K,"OpenEventW",3,k_declined}, {K,"GetThreadContext",2,k_declined},
+    {K,"OpenThread",3,k_declined}, {K,"OpenProcess",3,k_declined}, {K,"OpenEventW",3,k_OpenEventW}, {K,"GetThreadContext",2,k_declined},
     {K,"SetThreadContext",2,k_declined}, {K,"CreateProcessA",10,k_declined}, {K,"CreateProcessW",10,k_CreateProcessW}, {K,"CreateEventW",4,k_CreateEventA}, {K,"SetConsoleCP",1,one}, {K,"SetConsoleOutputCP",1,one}, {K,"SetConsoleTitleW",1,one},
     {K,"CreateHardLinkW",3,k_declined}, {K,"CreateSymbolicLinkW",3,k_declined}, {K,"DeviceIoControl",8,k_declined}, {K,"SetFileInformationByHandle",4,k_declined},
     {"bcrypt.dll","BCryptOpenAlgorithmProvider",4,b_fail}, {"bcrypt.dll","BCryptCloseAlgorithmProvider",2,zero}, {"bcrypt.dll","BCryptCreateHash",7,b_fail}, {"bcrypt.dll","BCryptDestroyHash",1,zero},

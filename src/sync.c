@@ -17,6 +17,8 @@ struct sobj {
     uint32_t owner; int recursion;          /* mutex */
     int suspended; uint32_t start, param, stack, exit_code;   /* thread */
     int pid;                                /* child process: signaled once it has ended */
+    int native;                             /* the child is a Linux program, not a second copy of this one running an exe */
+    int stop_pid;                           /* event: setting it asks this native child to stop (SIGTERM) */
 };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
@@ -36,6 +38,7 @@ static uint64_t set_event(uint32_t h_, int value)
 {
     struct handle *h = get_handle(h_, H_SYNC); struct sobj *o = h ? h->obj : NULL;
     if (!o || o->kind != S_EVENT) { set_err(6); return 0; }
+    if (value && o->stop_pid) kill(o->stop_pid, SIGTERM);
     pthread_mutex_lock(&lock);
     o->signaled = value;
     if (value) pthread_cond_broadcast(&cond);
@@ -149,13 +152,19 @@ static void *reap(void *arg)
     pthread_mutex_unlock(&lock);
     return NULL;
 }
-uint32_t sync_process_handle(int pid)
+static int native_pids[16], n_native;        /* native children that are, or were, running */
+uint32_t sync_process_handle(int pid, int native)
 {
     struct sobj *o = malloc(sizeof *o);
-    *o = (struct sobj){ .kind = S_PROCESS, .manual = 1, .pid = pid, .exit_code = 259 };
+    *o = (struct sobj){ .kind = S_PROCESS, .manual = 1, .pid = pid, .exit_code = 259, .native = native };
+    if (native) native_pids[n_native++ & 15] = pid;
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_create(&t, &at, reap, o);
     return new_handle(H_SYNC, -1, o);
+}
+uint32_t sync_process_ended(uint32_t exit_code)   /* a child that has already been waited for */
+{
+    return make((struct sobj){ .kind = S_PROCESS, .manual = 1, .signaled = 1, .exit_code = exit_code });
 }
 static struct sobj *process_of(uint32_t h_) { struct handle *h = get_handle(h_, H_SYNC); struct sobj *o = h ? h->obj : NULL; return o && o->kind == S_PROCESS ? o : NULL; }
 int sync_process_pid(uint32_t h) { struct sobj *o = process_of(h); return o ? o->pid : 0; }
@@ -164,6 +173,18 @@ int sync_process_stop(uint32_t h)             /* ask a child to end; 0 when the 
 {
     struct sobj *o = process_of(h);
     if (!o) return 0;
-    if (!o->signaled) kill(o->pid, SIGTERM);
+    if (!o->signaled) kill(o->pid, o->native ? SIGKILL : SIGTERM);      /* a native child is asked politely through its stop event first */
     return 1;
+}
+/* OpenEvent by name. Events are not shared between processes here, with one exception: a program that starts a
+ * native Linux helper may open the helper's stop event, a name ending in "-<the helper's process id>". Setting
+ * that event sends the helper SIGTERM, which is how a Linux program is asked to stop. */
+FN(k_OpenEventW)
+{
+    const uint16_t *w = a[2] ? P(a[2]) : NULL; int n = 0, pid = 0, mul = 1;
+    while (w && w[n]) n++;
+    for (int i = n - 1; i >= 0 && w[i] >= '0' && w[i] <= '9' && mul < 100000000; i--, mul *= 10) pid += (w[i] - '0') * mul;
+    for (int i = 0; pid && i < 16; i++)
+        if (native_pids[i] == pid && !kill(pid, 0)) return make((struct sobj){ .kind = S_EVENT, .manual = 1, .stop_pid = pid });
+    set_err(2); return 0;
 }
