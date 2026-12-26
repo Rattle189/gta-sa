@@ -624,7 +624,7 @@ SFN(k_CreateProcessW)                          /* (app, cmdline, ..., cwd, start
     extern char **environ; while (environ[n]) n++;
     char **envp = malloc(sizeof *envp * (size_t)(n + 4));
     memcpy(envp, environ, sizeof *envp * (size_t)n); envp[n] = env_cmd; envp[n + 1] = env_dir; envp[n + 2] = env_parent; envp[n + 3] = NULL;
-    char *argv[] = { "sa-loader", host, NULL };
+    char *argv[] = { "gta_sa", host, NULL };
     pid_t pid = fork();
     if (pid == 0) {
         execve("/proc/self/exe", argv, envp);

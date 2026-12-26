@@ -4,9 +4,11 @@ A Linux x86_64 program that maps your own installed 32-bit `gta_sa.exe` into
 memory, binds its Windows imports to host implementations, and runs it in a
 32-bit compatibility-mode code segment. It contains no game code or data.
 
-    make
-    ./sa-loader "/path/to/GTA San Andreas/gta_sa.exe"
-    SA_TRACE=1 ./sa-loader ...      # log every import call
+    ./build-dynamic.sh              # or ./build-static.sh; --help lists their options
+    ./gta_sa "/path/to/GTA San Andreas"
+    SA_TRACE=1 ./gta_sa ...         # log every import call
+
+The build produces one program, `gta_sa`.
 
 Layout: `src/main.c` (PE mapping, import binding, thread setup),
 `src/thunk.S` (32/64-bit mode switches), `src/win32.c` (Windows API
@@ -36,7 +38,7 @@ memory below 4 GiB; measured at about 0.2 MiB per frame in the world, so this
 is not a bottleneck. `SA_FPS=1` logs frame rate and lock statistics. The mouse is grabbed while the window has focus (`SA_NO_MOUSE_GRAB=1`
 turns that off).
 
-Options: `./sa-loader --help`. `-fullscreen`, `-width N -height N` (`-w`, `-h`) and
+Options: `./gta_sa --help`. `-fullscreen`, `-width N -height N` (`-w`, `-h`) and
 `-colormode 16|32` apply to one run. The game picks its video mode by a position
 stored in its settings file, so `src/dx9.cpp` arranges the mode list it serves so
 that the wanted mode sits at that position; the position is remembered in
@@ -72,7 +74,12 @@ Other files: `src/sync.c` (threads, events, semaphores, mutexes), `src/user.c`
 - `./build-static.sh` is for Debian, Ubuntu, Mint and Fedora. It links the C++ runtime, Vorbis and
   Ogg into the binary and, where the distribution has no SDL3 package, builds SDL3 into
   `third_party/sdl3-local`. glibc, FreeType, fontconfig and SDL3 stay shared libraries.
-- Both accept `--install-deps`; without it they only print the install command.
+- Both accept `--install-deps`; without it they only print the install command. `--help` (or `-h`,
+  `-H`) lists the options, and an unknown option stops the script with that list.
+- `--no-bundle-dxvk` leaves DXVK out of `gta_sa`, which then loads it from `third_party/` beside
+  itself and says so at start when it is not there. Packing it in is the default.
+- `--output DIR` (or `-o DIR`) also puts the finished `gta_sa` into DIR, your game folder for example.
+  Only the file `gta_sa` there is replaced, and only after the build succeeded.
 - Three DXVK versions are bundled. The loader asks the graphics card what it offers and uses
   DXVK 3.1.1 from Vulkan 1.4 on, 2.7.1 on Vulkan 1.3 with descriptor indexing, and 2.6.2 on
   Vulkan 1.3 without it (Intel Haswell and Broadwell). `SA_DXVK_LIB=/path/libdxvk_d3d9.so` forces one.
@@ -81,7 +88,7 @@ Other files: `src/sync.c` (threads, events, semaphores, mutexes), `src/user.c`
 
 ## One file: gta_sa
 
-Both build scripts also produce `gta_sa`: the loader with the three DXVK libraries packed inside, so
+Both build scripts produce `gta_sa`: the loader with the three DXVK libraries packed inside, so
 that single file is all you copy to another machine. Nothing of the game is in it. Start it with the
 game's folder or its exe (`./gta_sa "/path/to/GTA San Andreas"`), or with no path at all when it lies
 in the game folder, is started from there, or was told once with `./gta_sa --game /path`.
@@ -142,12 +149,6 @@ plugin against a stand-in for the game.
 an exe that is not large-address-aware. A mod set that only dies with this option runs out of
 address space, not of anything else. The default is 3840.
 
-## One thing to click
-
-`gta_sa_x86_64` is built next to `sa-loader`. It finds your `gta_sa.exe` (in `~/Games/GTA San Andreas`,
-beside itself, or wherever `gta_sa_x86_64 --game /path/to/gta_sa.exe` told it once) and starts the
-loader with it. Options such as `-fullscreen` are passed on. It holds nothing of the game.
-
 ## Speed notes
 
 Each call from the game into the loader switches between 32-bit and 64-bit code. On processors with
@@ -159,7 +160,7 @@ rate and where the time goes every five seconds.
 
 ## Checking mods without starting the game
 
-`./sa-loader --check-mods` (or `./gta_sa_x86_64 --check-mods`) reads the import table of every
+`./gta_sa --check-mods` reads the import table of every
 `.asi` in the mods folder and its `scripts` folder, and every `.cleo` in `cleo`, and lists the
 Windows functions each one imports that the loader lacks. Nothing is loaded or run. A plugin with
 missing functions still loads; the game only stops if the plugin calls one. `src/compat.c` holds

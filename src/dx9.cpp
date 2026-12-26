@@ -592,6 +592,9 @@ static void pick_renderer()
         return;
     }
     use_gl = true;
+    if (!bundle_dxvk_3_1_1 && access(v3.c_str(), R_OK) && access(v27.c_str(), R_OK) && access(v26.c_str(), R_OK) && !getenv("SA_DXVK_LIB"))
+        LOG("This program was built without DXVK inside, and none was found in %s (tools/fetch-dxvk.sh puts it there; SA_DXVK_LIB=/path/libdxvk_d3d9.so names one elsewhere). The loader's own OpenGL renderer draws instead.", base.c_str());
+    else
     LOG("No DXVK version can use this graphics card (its driver must offer Vulkan 1.3), so the loader's own OpenGL renderer draws instead. It is unfinished.");
 }
 extern "C" int d3d9_uses_opengl(void) { pick_renderer(); return use_gl; }
