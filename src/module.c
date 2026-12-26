@@ -282,6 +282,7 @@ static int load_plugins_in(const char *dir)
         if (dot && !strcasecmp(dot, ".asi") && !module_find(list[i]->d_name)) {
             char path[PATH_MAX * 2]; snprintf(path, sizeof path, "%s/%s", dir, list[i]->d_name);
             LOG("plugin %s", list[i]->d_name);
+            if (!strcasecmp(list[i]->d_name, "coop.asi")) steam_notice();
             if (module_load_file(path, list[i]->d_name)) count++;
         }
         free(list[i]);

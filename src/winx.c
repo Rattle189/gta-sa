@@ -21,6 +21,8 @@
 
 #define FN(name) uint64_t name(uint32_t *a)
 #define SFN(name) static uint64_t name(uint32_t *a)
+#include <pthread.h>
+FN(k_WaitForSingleObject);
 FN(k_GetExitCodeProcess); FN(k_LoadLibraryA); FN(k_GetModuleHandleA); FN(k_GetModuleFileNameA); FN(k_CreateSemaphoreA); FN(k_InitializeCriticalSection);
 FN(k_FindFirstFileA); FN(k_DeleteFileA); FN(k_CreateDirectoryA); FN(k_SetEvent); FN(u_GetKeyState); FN(u_GetForegroundWindow); FN(u_GetCursorPos); FN(u_PeekMessageA); FN(u_MapVirtualKeyA); FN(k_GetTickCount); FN(k_TlsAlloc); FN(k_TlsGetValue); FN(k_TlsSetValue); FN(k_TlsFree); FN(k_GetSystemTimeAsFileTime); FN(k_CreateEventA); FN(k_CreateFileW); FN(k_GetFileAttributesA); FN(k_FindNextFileA); FN(k_GetCurrentDirectoryA); FN(k_SetCurrentDirectoryA); FN(k_GetFullPathNameA); FN(k_LCMapStringW); FN(k_GetCommandLineA); FN(u_GetWindowLongA); FN(u_SetWindowLongA); FN(u_SendMessageA);
 
@@ -363,6 +365,27 @@ SFN(k_AcquireSRW) { uint32_t *l = P(a[0]); while (!__sync_bool_compare_and_swap(
 SFN(k_ReleaseSRW) { __sync_lock_release((uint32_t *)P(a[0])); return 0; }
 /* Condition variable, the simplest valid kind: every wait is a short sleep and may wake early. */
 SFN(k_SleepCondSRW) { uint32_t *l = P(a[1]); __sync_lock_release(l); usleep(500); while (!__sync_bool_compare_and_swap(l, 0, 1)) sched_yield(); return 1; }
+/* Condition variables with a critical section (Microsoft's documentation of SleepConditionVariableCS and
+ * WakeConditionVariable). The variable's word counts wake-ups: a sleeper leaves the section, waits for the count to
+ * move, and enters again. Waking more sleepers than asked is allowed, since callers must test their condition again. */
+FN(k_EnterCriticalSection); FN(k_LeaveCriticalSection);
+SFN(k_SleepCondCS)
+{
+    uint32_t *cv = P(a[0]), seen = __atomic_load_n(cv, __ATOMIC_SEQ_CST), cs[1] = { a[1] }, ok = 1;
+    struct timespec t0, t; clock_gettime(CLOCK_MONOTONIC, &t0);
+    k_LeaveCriticalSection(cs);
+    for (unsigned spins = 0; __atomic_load_n(cv, __ATOMIC_SEQ_CST) == seen; spins++) {
+        if (a[2] != INVALID) {
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            if ((t.tv_sec - t0.tv_sec) * 1000ll + (t.tv_nsec - t0.tv_nsec) / 1000000 >= (long long)a[2]) { ok = 0; break; }
+        }
+        if (spins < 200) sched_yield(); else usleep(200);
+    }
+    k_EnterCriticalSection(cs);
+    if (!ok) set_err(1460);
+    return ok;
+}
+SFN(k_WakeCond) { __atomic_add_fetch((uint32_t *)P(a[0]), 1, __ATOMIC_SEQ_CST); return 0; }
 /* One-time initialisation: word is 0 before, 2 once done. */
 SFN(k_InitOnceBegin)
 {
@@ -469,6 +492,89 @@ SFN(k_GetModuleInformation)                    /* { base, size, entry point }: k
 SFN(k_AcquireSRWShared) { uint32_t *l = P(a[0]); while (!__sync_bool_compare_and_swap(l, 0, 1)) sched_yield(); return 0; }   /* readers take it exclusively: correct, only slower */
 SFN(k_invalid) { (void)a; set_err(50); return INVALID; }
 /* Snapshots of threads and processes are empty: a hooking library that wants to pause other threads finds none. */
+/* ---- file mappings (written from Microsoft's documentation of CreateFileMapping, OpenFileMapping and MapViewOfFile) ----
+ * A mapping here is a block of the game's memory: named ones are found again by name, which is how a plugin shares
+ * data between its own libraries; one made from a file holds a copy of the file and is not written back. */
+static struct mapping { char name[128]; uint8_t *mem; uint64_t size; } mappings[64];
+static int nmappings;
+static pthread_mutex_t mapping_lock = PTHREAD_MUTEX_INITIALIZER;
+#define MAPPING_BASE 0x6d000000u
+static int mapping_named(const char *name) { for (int i = 0; i < nmappings; i++) if (*mappings[i].name && !strcasecmp(mappings[i].name, name)) return i; return -1; }
+SFN(k_CreateFileMappingA)
+{
+    const char *name = a[5] ? P(a[5]) : ""; uint64_t size = (uint64_t)a[3] << 32 | a[4];
+    pthread_mutex_lock(&mapping_lock);
+    int i = *name ? mapping_named(name) : -1; uint32_t r = 0;
+    if (i >= 0) { set_err(183); r = MAPPING_BASE + i; }                    /* exists already: the same one, as Windows does */
+    else if (nmappings < 64) {
+        struct handle *f = a[0] != INVALID ? get_handle(a[0], H_FILE) : NULL; struct stat st;
+        if (f && !fstat(f->fd, &st) && (!size || size > (uint64_t)st.st_size)) { if (!size) size = st.st_size; }
+        if (a[0] != INVALID && !f) set_err(6);
+        else if (!size || size > (1u << 30)) set_err(87);
+        else {
+            uint8_t *mem = lalloc(size, 1);
+            if (!mem) set_err(8);
+            else {
+                if (f) { uint64_t done = 0; ssize_t n; while (done < size && (n = pread(f->fd, mem + done, size - done, done)) > 0) done += n; }
+                i = nmappings++; snprintf(mappings[i].name, sizeof mappings[i].name, "%s", name); mappings[i].mem = mem; mappings[i].size = size;
+                set_err(0); r = MAPPING_BASE + i;
+            }
+        }
+    } else set_err(8);
+    pthread_mutex_unlock(&mapping_lock);
+    if (trace) LOG("  CreateFileMappingA(\"%s\", %llu bytes) -> %#x", name, (unsigned long long)size, r);
+    return r;
+}
+SFN(k_OpenFileMappingA)
+{
+    pthread_mutex_lock(&mapping_lock);
+    int i = a[2] ? mapping_named(P(a[2])) : -1;
+    pthread_mutex_unlock(&mapping_lock);
+    if (i < 0) { set_err(2); return 0; }
+    return MAPPING_BASE + i;
+}
+SFN(k_MapViewOfFile)
+{
+    uint32_t i = a[0] - MAPPING_BASE; uint64_t off = (uint64_t)a[2] << 32 | a[3];
+    if (i >= (uint32_t)nmappings || off + a[4] > mappings[i].size) { set_err(i >= (uint32_t)nmappings ? 6 : 87); return 0; }
+    return G(mappings[i].mem + off);
+}
+SFN(k_UnmapViewOfFile) { (void)a; return 1; }                              /* the block stays: other views may still look at it */
+
+/* Wait for one or all of several objects, by asking each in turn (Microsoft's documentation of WaitForMultipleObjects). */
+SFN(k_WaitForMultipleObjects)
+{
+    uint32_t n = a[0], *h = P(a[1]), all = a[2], ms = a[3], waited = 0;
+    if (!n || n > 64) { set_err(87); return INVALID; }
+    if (all) {
+        for (uint32_t i = 0; i < n; i++) { uint32_t args[2] = { h[i], ms }; uint32_t r = (uint32_t)k_WaitForSingleObject(args); if (r) return r; }
+        return 0;
+    }
+    for (;;) {
+        for (uint32_t i = 0; i < n; i++) { uint32_t args[2] = { h[i], 0 }; uint32_t r = (uint32_t)k_WaitForSingleObject(args); if (!r) return i; if (r == INVALID) return INVALID; }
+        if (ms != INVALID && waited >= ms) return 0x102;
+        usleep(2000); waited += 2;
+    }
+}
+/* Watching a folder for changes: accepted, and no change is ever reported. A plugin that reloads files when they
+ * change on disk then simply never does. */
+SFN(k_ReadDirectoryChangesW) { if (a[5]) *(uint32_t *)P(a[5]) = 0; return 1; }
+SFN(k_GetFileAttributesExA)
+{
+    char path[PATH_MAX * 2]; struct stat st;
+    loader_host_path(P(a[0]), path, 0);
+    if (stat(path, &st)) { set_err(2); return 0; }
+    uint32_t *d = P(a[2]);
+    uint64_t ft = (st.st_mtime + 11644473600ull) * 10000000ull;
+    d[0] = S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+    memcpy(&d[1], &ft, 8); memcpy(&d[3], &ft, 8); memcpy(&d[5], &ft, 8);
+    d[7] = (uint64_t)st.st_size >> 32; d[8] = (uint32_t)st.st_size;
+    return 1;
+}
+/* dbghelp: only asked for when a plugin writes its own crash report; there are no Windows symbols to give it. */
+SFN(k_SymFalse) { (void)a; set_err(50); return 0; }
+SFN(k_SymSetOptions) { return a[0]; }
+SFN(k_SymCleanup) { (void)a; return 1; }
 SFN(k_Snapshot) { (void)a; uint32_t args[4] = { 0, 1, 1, 0 }; return k_CreateEventA(args); }
 SFN(k_NoMore) { (void)a; set_err(18); return 0; }
 /* The thread list holds the calling thread only, which is the one a caller never needs to pause. */
@@ -692,7 +798,7 @@ const struct import_def extra_defs[] = {
     {K,"FindFirstFileW",2,k_FindFirstFileW}, {K,"GetFileAttributesW",1,k_GetFileAttributesW}, {K,"GetFileAttributesExW",3,k_GetFileAttributesExW},
     {K,"CreateFile2",5,k_CreateFile2}, {K,"AreFileApisANSI",0,one}, {K,"GetFileInformationByHandleEx",4,zero},
     {K,"RtlCaptureStackBackTrace",4,zero}, {K,"InitOnceBeginInitialize",4,k_InitOnceBegin}, {K,"InitOnceComplete",3,k_InitOnceComplete},
-    {K,"GetSystemTimePreciseAsFileTime",1,k_GetSystemTimeAsFileTime}, {K,"WakeAllConditionVariable",1,zero},
+    {K,"GetSystemTimePreciseAsFileTime",1,k_GetSystemTimeAsFileTime}, {K,"WakeAllConditionVariable",1,k_WakeCond}, {K,"WakeConditionVariable",1,k_WakeCond}, {K,"SleepConditionVariableCS",3,k_SleepCondCS},
     {K,"SleepConditionVariableSRW",4,k_SleepCondSRW}, {K,"GlobalMemoryStatusEx",1,k_GlobalMemoryStatusEx},
     {U,"FillRect",3,one}, {U,"InvalidateRect",3,one}, {U,"EndPaint",2,one}, {U,"BeginPaint",2,zero}, {U,"IsWindow",1,one},
     {U,"MonitorFromWindow",2,u_MonitorFromWindow}, {U,"GetMonitorInfoW",2,u_GetMonitorInfoW},
@@ -712,6 +818,11 @@ const struct import_def extra_defs[] = {
     {K,"AcquireSRWLockShared",1,k_AcquireSRWShared}, {K,"ReleaseSRWLockShared",1,k_ReleaseSRW}, {K,"SetEvent",1,k_SetEvent},
     {K,"DisableThreadLibraryCalls",1,one}, {K,"SetThreadStackGuarantee",1,one}, {K,"FormatMessageW",7,zero},
     /* other processes, thread inspection and job objects: declined */
+    {K,"CreateFileMappingA",6,k_CreateFileMappingA}, {K,"OpenFileMappingA",3,k_OpenFileMappingA}, {K,"MapViewOfFile",5,k_MapViewOfFile},
+    {K,"UnmapViewOfFile",1,k_UnmapViewOfFile}, {K,"WaitForMultipleObjects",4,k_WaitForMultipleObjects}, {K,"ReadDirectoryChangesW",8,k_ReadDirectoryChangesW},
+    {K,"GetFileAttributesExA",3,k_GetFileAttributesExA}, {K,"Module32First",2,k_NoMore}, {K,"Module32Next",2,k_NoMore},
+    {"dbghelp.dll","SymInitialize",3,k_SymFalse}, {"dbghelp.dll","StackWalk64",9,k_SymFalse}, {"dbghelp.dll","SymFromAddr",5,k_SymFalse},
+    {"dbghelp.dll","SymCleanup",1,k_SymCleanup}, {"dbghelp.dll","SymSetOptions",1,k_SymSetOptions},
     {K,"CreateToolhelp32Snapshot",2,k_Snapshot}, {K,"Thread32First",2,k_Thread32First}, {K,"Thread32Next",2,k_NoMore},
     {K,"Module32FirstW",2,k_NoMore}, {K,"Module32NextW",2,k_NoMore}, {K,"Process32FirstW",2,k_NoMore}, {K,"Process32NextW",2,k_NoMore},
     {K,"OpenThread",3,k_declined}, {K,"OpenProcess",3,k_declined}, {K,"OpenEventW",3,k_declined}, {K,"GetThreadContext",2,k_declined},

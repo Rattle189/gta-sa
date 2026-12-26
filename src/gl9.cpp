@@ -1109,7 +1109,9 @@ bool Device::prepare_draw(const Layout &l, const Stream *streams, GLuint overrid
     apply_states(l.rhw);
     /* uniforms */
     bool first = !p->sent; p->sent = true;
-    float vp[4] = { l.rhw ? 2.0f / s.vp.Width : 0, l.rhw ? 2.0f / s.vp.Height : 0, l.rhw ? 0 : 1.0f / s.vp.Width, l.rhw ? 0 : 1.0f / s.vp.Height };
+    /* Direct3D 9 puts pixel centres on whole coordinates and OpenGL on halves, for vertices given in screen pixels as much
+     * as for transformed ones: without the half pixel a screen-sized textured rectangle samples between texels and softens the picture. */
+    float vp[4] = { l.rhw ? 2.0f / s.vp.Width : 0, l.rhw ? 2.0f / s.vp.Height : 0, 1.0f / s.vp.Width, 1.0f / s.vp.Height };
     if (p->u_vp >= 0 && (first || memcmp(vp, p->vp, sizeof vp))) { glUniform4fv(p->u_vp, 1, vp); memcpy(p->vp, vp, sizeof vp); }
     if (vsh && p->u_vc >= 0 && (first || p->vc_gen != vsc_gen)) { glUniform4fv(p->u_vc, vsh->tr.nconst ? vsh->tr.nconst : 1, s.vsc[0]); p->vc_gen = vsc_gen; }
     if (psh && p->u_pc >= 0 && (first || p->pc_gen != psc_gen)) { glUniform4fv(p->u_pc, psh->tr.nconst ? psh->tr.nconst : 1, s.psc[0]); p->pc_gen = psc_gen; }
