@@ -14,6 +14,9 @@
 #define memset plugin_memset
 #define memcpy plugin_memcpy
 #define DllMain plugin_main
+#define __thiscall
+static int inits; static void *last_init;
+#define CALL_INIT(p) (inits++, last_init = (p))
 #include "safixes.c"
 #undef memset
 #undef memcpy
@@ -21,7 +24,7 @@
 #undef n
 
 static int as_loader, top_mb, fails, checks; static u32 tick;
-static struct { const char *key; int value; } overrides[16]; static int n_over;
+static struct { const char *key; int value; } overrides[32]; static int n_over;
 static char logged[8192];
 u32 GetModuleHandleA(const char *name) { return name ? 1 : 0x400000; }
 u32 GetProcAddress(u32 h, const char *name) { (void)h; return as_loader && !strcmp(name, "sa_loader_memstats") ? 1 : 0; }
@@ -71,6 +74,13 @@ static void fresh_game(int flag)
     W(0x400000, 'M', 'Z'); w32(0x40003c, 0x80); w32(0x400080, 0x4550); w32(0x4000d0, 0x900000); *(u16 *)AT(0x400096) = (u16)(0x10f | (flag ? 0x20 : 0));
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) { *AT(limits[i].at) = 0x68; w32(limits[i].at + 1, limits[i].was); }
     W(0x5b8fe3, 0x6a, 50);
+    for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) {     /* each store's hand-out routine, its count at zero and its records as the game makes them */
+        struct store *st = &stores[i]; u32 fn = st->fn;
+        W(fn, 0xa1); w32(fn + 1, st->count_at); W(fn + 5, 0x56, 0x8d, 0x34, st->mid, 0x40, 0x8d, 0x34, 0xb5); w32(fn + 0xD, st->base);
+        w32(st->count_at, 0);
+        for (u32 k = 0; k < st->own; k++) { memset(AT(st->base + k * st->size), 0, st->size); w32(st->base + k * st->size, 0x85BD30); w32(st->base + k * st->size + 8, 0xffffffff); }
+        st->extra_at = st->extra_cap = st->extra_n = st->on = 0; st->have_tmpl = st->told = st->told_full = st->told_moved = 0;
+    }
     W(0x5719b0, 0xb8); w32(0x5719b1, 0xB9B9A8); W(0x5719ba, 0xba); w32(0x5719bb, 3000); W(0x5719d1, 0xc7, 0x05); w32(0x5719d3, 0xBA1760);
     W(0x5b8e64, 0xc7, 0x05); w32(0x5b8e66, 0x8A5A80); w32(0x5b8e6a, 0x3200000);
     W(0x4099c0, 0x7c); W(0x409a69, 0x7c); W(0x40d2c8, 0x7c); W(0x40d3a7, 0x7c); W(0x40d7ce, 0x0f, 0x8c); W(0x40e0ff, 0x7c); W(0x40e115, 0x7d);
@@ -78,7 +88,7 @@ static void fresh_game(int flag)
     W(0x4eb9d9, 0xa0,0x49,0xcb,0xb7,0x00, 0x84,0xc0, 0x75,0x19, 0xa0,0x48,0xcb,0xb7,0x00, 0x84,0xc0, 0x75,0x10);
     W(0x4e82a4, 0x8a,0x15,0x49,0xcb,0xb7,0x00, 0x84,0xd2, 0x75,0x13, 0x8a,0x15,0x48,0xcb,0xb7,0x00, 0x84,0xd2, 0x75,0x09);
     W(HUD_CALL, 0xE8); w32(HUD_CALL + 1, HUD_DRAW - (HUD_CALL + 5));
-    memset(AT(0xB74480), 0, 0x48); memset(AT(0xA9B0C8), 0, 4 * 700);
+    w32(0xAAE950, 0); w32(0xB1F650, 0); w32(0xB478F8, 0); memset(AT(0xB74480), 0, 0x48); memset(AT(0xA9B0C8), 0, 4 * 700);
     n_over = 0; as_loader = 0; top_mb = 2048; hud_draw_before = 0; stream_set = 0; fake_free_mb = 1500; fake_block_mb = 500; w32(STREAM_LIMIT, 0); w32(STREAM_USED, 0);
 }
 static void set(const char *key, int value) { overrides[n_over].key = key; overrides[n_over++].value = value; }
@@ -186,7 +196,7 @@ int main(void)
 
     fresh_game(0);
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) set(limits[i].key, 0);
-    set("VehicleStructures", 0); set("EntityReferences", 0); set("MemoryMB", 0); set("MenuCountsAsPause", 0); set("Variety", 0); set("LowSpaceFreeMB", 0);
+    set("VehicleStructures", 0); set("EntityReferences", 0); for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) set(stores[i].key, 0); set("MemoryMB", 0); set("MenuCountsAsPause", 0); set("Variety", 0); set("LowSpaceFreeMB", 0);
     {   static u8 before[0x900000]; memcpy(before, AT(0x400000), sizeof before);
         run("everything switched off in safixes.ini");
         check(!memcmp(before, AT(0x400000), sizeof before), "nothing changed when everything is off");
@@ -209,6 +219,27 @@ int main(void)
         w32(0xA9B0C8 + 4 * 401, MODELS + 0x100); w32(MODELS + 0x100, 0x12345678); *(short *)AT(MODELS + 0x152) = 10;
         w32(0xB74494, 0); traffic_told = 0; tick = 900000; traffic_tick(); tick += 2000; traffic_tick();
         check(*(short *)AT(MODELS + 0x52) == 10 && strstr(logged, "vehicle model table is not as 1.0 US has it") != 0, "traffic: a foreign model table is not written to"); }
+
+    /* model stores: 95 animated objects where the game has room for 92 */
+    fresh_game(1); top_mb = 4096; set("AnimatedObjects", 95); set("TimedObjects", 0); run("4 GB, then 97 animated objects with room for 95");
+    {   struct store *st = &stores[0]; u32 after = st->base + st->own * st->size, guard = rd32(after);
+        check(*AT(st->fn + 5) == 0xe9 && rd32(st->fn + 6) == (u32)(uptr)add_animated - (st->fn + 10) && rd32(st->fn + 1) == st->count_at && rd32(st->fn + 0xD) == st->base, "store: taken over between the two numbers");
+        check(*AT(stores[1].fn + 5) == 0x56, "store: one switched off is untouched");
+        inits = 0;
+        for (int id = 3000; id < 3092; id++) add_animated(id);
+        check(rd32(st->count_at) == 92 && rd32(MODEL_TABLE + 4 * 3091) == st->base + 91 * st->size && inits == 92, "store: the game's own records first");
+        void *p = add_animated(3092);
+        check(rd32(st->count_at) == 92 && (u32)(uptr)p == st->extra_at && rd32(MODEL_TABLE + 4 * 3092) == st->extra_at && rd32(st->extra_at) == 0x85BD30 && rd32(st->extra_at + 8) == 0xffffffff && last_init == p, "store: the 93rd comes from the extra room, made like the game's");
+        add_animated(3093); add_animated(3094);
+        check(rd32(after) == guard && st->extra_n == 3 && strstr(logged, "the game's own 92 are used up (model 3092)") != 0, "store: nothing written past the game's store");
+        add_animated(3095);
+        check(strstr(logged, "animated objects FULL at 95") != 0 && rd32(st->count_at) == 93, "store: full is said, then the game's own behaviour");
+        report_in_force(); check(strstr(logged, "animated objects 96/95") != 0 && strstr(logged, "timed objects 0/169") != 0, "store: use in the report");
+        w32(st->count_at, 0); add_animated(3000); check(st->extra_n == 0 && rd32(st->count_at) == 1, "store: starts afresh with the game");
+        w32(st->fn + 1, 0xC00000); w32(st->fn + 0xD, 0xC00004); w32(0xC00000, 7); p = add_animated(3001);
+        check((u32)(uptr)p == 0xC00004 + 7 * st->size && rd32(0xC00000) == 8 && strstr(logged, "another mod moved this store") != 0, "store: a store moved by another mod afterwards is followed"); }
+    fresh_game(1); W(stores[0].fn + 0xD, 0x11, 0x22, 0x33, 0x44); run("a store another mod already moved");
+    check(*AT(stores[0].fn + 5) == 0x56 && strstr(logged, "animated objects left alone: the game's own 92 are not there") != 0 && *AT(stores[1].fn + 5) == 0xe9, "store: stand down for a store already changed");
 
     /* the crash recorder: a write to address 8 from the game's code, called from two places in it */
     fresh_game(1); top_mb = 4096; run("4 GB, then a fault");

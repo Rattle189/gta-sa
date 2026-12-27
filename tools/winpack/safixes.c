@@ -126,6 +126,95 @@ static void raise_limits(void)
     }
 }
 
+/* ---- room: model stores -----------------------------------------------------------------------
+ * Every object type a map file defines gets a record from a fixed store, one store per kind: 92 for animated objects
+ * ("anim" lines), 169 for timed ones, 70 for breakable ones, 51 for weapons. A map mod that defines one more makes the
+ * game take the record after the last, which is the next store's memory; it then calls through a table pointer that
+ * is not there and dies while reading its .ide files (seen: 0x4c675a, reading 0x18, at the 93rd animated object).
+ * The stores are plain arrays that the game also walks when it shuts down, so they are not moved. Instead the
+ * routine that hands out a record is taken over: while the game's own store has room it does exactly what the game
+ * did; after that the record comes from extra room of ours, made as a copy of an unused record noted at the first
+ * call. The game's own count never goes past its store, so its shutdown walk stays inside it.
+ * The takeover sits on the five bytes after the routine's first instruction, where no number is that a limit
+ * adjuster would change. If one moves the store after us, we see it at the next call and do just what it asks. */
+#ifndef CALL_INIT
+#define CALL_INIT(p) ((void (__thiscall *)(void *))(uptr)rd32(rd32((u32)(uptr)(p)) + 0x18))(p)   /* the record's seventh virtual function: Init */
+#endif
+#define MODEL_TABLE 0xA9B0C8u
+static struct store {
+    u32 fn, count_at, base, size, own; u8 mid;               /* mid: the byte that differs in "lea esi, [eax+eax*N]" */
+    const char *key, *what; int def;
+    u32 extra_at, extra_cap, extra_n, on; int have_tmpl, told, told_full, told_moved; u8 tmpl[0x28];
+} stores[] = {
+    { 0x4c6740, 0xB1E958, 0xB1E95C, 0x24, 92, 0xc0, "AnimatedObjects", "animated objects", 500, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c66b0, 0xB1C960, 0xB1C964, 0x24, 169, 0xc0, "TimedObjects", "timed objects", 1000, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c6650, 0xB1BF58, 0xB1BF5C, 0x24, 70, 0xc0, "BreakableObjects", "breakable objects", 300, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c6710, 0xB1E158, 0xB1E15C, 0x28, 51, 0x80, "WeaponModels", "weapon models", 200, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+};
+static u32 exe_top_for_stores;
+static void *store_add(struct store *st, int id)
+{
+    u32 count_at = rd32(st->fn + 1), base = rd32(st->fn + 0xD), count = rd32(count_at), p = 0;
+    if (count_at != st->count_at || base != st->base) {      /* another mod moved the store after us: its store, its rules */
+        if (!st->told_moved) { st->told_moved = 1; LINE(o); s(&o, "limits: "); s(&o, st->what); s(&o, ": another mod moved this store after this plugin; left to it"); SAY(o); }
+        p = base + count * st->size;
+        count++; memcpy(AT(count_at), &count, 4);
+    } else {
+        if (!st->have_tmpl && count == 0) {                  /* nothing handed out yet: the last record is as the game made it */
+            memcpy(st->tmpl, AT(base + (st->own - 1) * st->size), st->size);
+            u32 table; memcpy(&table, st->tmpl, 4);
+            st->have_tmpl = table >= 0x401000 && table < exe_top_for_stores;
+        }
+        if (count < st->own) {
+            st->extra_n = 0;                                 /* the game started its stores afresh */
+            p = base + count * st->size;
+            count++; memcpy(AT(count_at), &count, 4);
+        } else if (st->have_tmpl && st->extra_n < st->extra_cap) {
+            p = st->extra_at + st->extra_n * st->size;
+            memcpy(AT(p), st->tmpl, st->size);
+            st->extra_n++;
+            if (!st->told) { st->told = 1; LINE(o); s(&o, "limits: "); s(&o, st->what); s(&o, ": the game's own "); n(&o, st->own); s(&o, " are used up (model "); n(&o, (u32)id); s(&o, "); going on in this plugin's extra room. Without it the game would have crashed here"); SAY(o); }
+        } else {
+            if (!st->told_full) { st->told_full = 1; LINE(o); s(&o, "limits: "); s(&o, st->what); s(&o, " FULL at "); n(&o, st->own + st->extra_n); s(&o, " (model "); n(&o, (u32)id); s(&o, "): the game will crash now. Raise "); s(&o, st->key); s(&o, " in safixes.ini"); SAY(o); }
+            p = base + count * st->size;                     /* what the game would have done */
+            count++; memcpy(AT(count_at), &count, 4);
+        }
+    }
+    CALL_INIT(AT(p));
+    memcpy(AT(MODEL_TABLE + 4 * (u32)id), &p, 4);
+    return AT(p);
+}
+static void *__cdecl add_animated(int id) { return store_add(&stores[0], id); }
+static void *__cdecl add_timed(int id) { return store_add(&stores[1], id); }
+static void *__cdecl add_breakable(int id) { return store_add(&stores[2], id); }
+static void *__cdecl add_weapon(int id) { return store_add(&stores[3], id); }
+static void widen_stores(u32 exe_end)
+{
+    static void *(__cdecl *const takers[])(int) = { add_animated, add_timed, add_breakable, add_weapon };
+    exe_top_for_stores = exe_end;
+    for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) {
+        struct store *st = &stores[i];
+        LINE(o); s(&o, "limits: "); s(&o, st->what);
+        int want = setting("limits", st->key, st->def);
+        if (want <= 0) { s(&o, " left alone (safixes.ini)"); SAY(o); continue; }
+        if ((u32)want <= st->own || want > 100000) want = st->def;
+        const u8 *q = AT(st->fn);
+        const u8 mid[5] = { 0x56, 0x8d, 0x34, st->mid, 0x40 };   /* push esi / lea esi, [eax+eax*N] / inc eax */
+        if (q[0] != 0xa1 || rd32(st->fn + 1) != st->count_at || !same(q + 5, mid, 5) || rd32(st->fn + 0xD) != st->base) {
+            s(&o, " left alone: the game's own "); n(&o, st->own); s(&o, " are not there (another mod changed the store, or this is not 1.0 US)"); SAY(o); continue;
+        }
+        st->extra_cap = (u32)want - st->own;
+        st->extra_at = VirtualAlloc(0, st->extra_cap * st->size, 0x3000, 4);
+        if (!st->extra_at) { s(&o, " NOT raised: no memory for the extra room"); SAY(o); continue; }
+        u8 jmp[5] = { 0xe9, 0, 0, 0, 0 };
+        u32 rel = (u32)(uptr)takers[i] - (st->fn + 5 + 5);
+        memcpy(jmp + 1, &rel, 4);
+        if (poke(st->fn + 5, jmp, 5)) { st->on = 1; s(&o, " raised from "); n(&o, st->own); s(&o, " to "); n(&o, (u32)want); }
+        else s(&o, " NOT changed: Windows refused the write");
+        SAY(o);
+    }
+}
+
 /* ---- room: entity reference records --------------------------------------------------------------
  * 3000 in a fixed table, used only as a linked list. The routine at 0x5719b0 strings them together:
  * "mov eax, table / mov [free], eax / mov edx, 3000 / ... / mov [last record], 0". When the list runs dry a pointer
@@ -371,6 +460,16 @@ static void report_in_force(void)
         s(&o, stream_set && limit == stream_set ? " (ours)" : stream_set ? " (changed by another mod after this plugin set it)" : " (not set by this plugin)");
         SAY(o);
     }
+    {   /* how many object types each kind has defined, against the room for it */
+        static const struct { u32 count_at, own; const char *what; } fixed[] = { { 0xAAE950, 14000, "plain objects" }, { 0xB1F650, 212, "vehicles" }, { 0xB478F8, 278, "peds" } };
+        LINE(o); s(&o, "in force: model stores:");
+        for (u32 i = 0; i < sizeof fixed / sizeof fixed[0]; i++) { s(&o, i ? ", " : " "); s(&o, fixed[i].what); s(&o, " "); n(&o, rd32(fixed[i].count_at)); s(&o, "/"); n(&o, fixed[i].own); }
+        for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) {
+            const struct store *st = &stores[i];
+            s(&o, ", "); s(&o, st->what); s(&o, " "); n(&o, rd32(rd32(st->fn + 1)) + st->extra_n); s(&o, "/"); n(&o, st->own + (st->on ? st->extra_cap : 0));
+        }
+        SAY(o);
+    }
     if (references_table) {
         /* The routine was pointed at our table. If its three numbers no longer agree, another mod changed some of them afterwards. */
         u32 table = rd32(0x5719b0 + 1), count = rd32(0x5719b0 + 11), last = rd32(0x5719b0 + 35);
@@ -495,7 +594,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 4: crash recorder)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 5: crash recorder, model stores)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
@@ -518,6 +617,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
     }
     record_crashes();
     raise_limits();
+    widen_stores(exe_end);
     raise_references();
     raise_streaming();
     radio_menu_guard();
