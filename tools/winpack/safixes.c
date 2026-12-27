@@ -97,6 +97,9 @@ static const struct { u32 at, was, now; const char *key, *what; } limits[] = {
     { 0x550fb9, 500, 2000, "EntryInfo", "entry info" },
     { 0x551096, 350, 700, "Objects", "objects" },
     { 0x5510ce, 2500, 5000, "Dummies", "dummies" },
+    /* One for every building a map file places. A map pack that places more gets no building from the full pool, and the
+     * game uses the nothing it got (seen: 0x5381a5, reading 0, while loading a streamed .ipl). */
+    { 0x55105e, 13000, 40000, "Buildings", "buildings" },
 };
 static void raise_limits(void)
 {
@@ -570,6 +573,26 @@ static int __stdcall on_fault(u32 **info)
             if (found) SAY(o);
         }
     }
+    {   /* code outside every module (made at run time by a mod's hook): its bytes are the only way to tell whose it is */
+        u32 ip = rec[3], q[7];
+        if (VirtualQuery(AT(ip), q, 28) >= 28 && q[4] == 0x1000 && q[6] != 0x1000000 && !(q[5] & 0x101) && q[0] + q[3] - ip >= 24 && ip - q[0] >= 16) {
+            LINE(o); s(&o, "CRASH: that code is in no module (memory block from "); hex(&o, q[1]); s(&o, "). Bytes from 16 before it:");
+            for (u32 i = 0; i < 40; i++) { static const char d[] = "0123456789abcdef"; u8 v = *(const u8 *)AT(ip - 16 + i); char t[3] = { d[v >> 4], d[v & 15], 0 }; s(&o, i == 16 ? " | " : " "); s(&o, t); }
+            SAY(o);
+        }
+    }
+    {   /* a register that holds a model's record: say which model, and whether its data is in memory (a model used before it is loaded is a classic) */
+        static const u16 regs[] = { 0xA4, 0xA0, 0xAC, 0xB4, 0x9C, 0xB0 }; u32 told_rec = 0;
+        for (u32 r = 0; r < 6; r++) {
+            u32 v = REG(regs[r]); if (v < 0x10000 || v == told_rec) continue;
+            for (u32 id = 0; id < 20000; id++) if (rd32(0xA9B0C8 + id * 4) == v) {
+                u32 q[7]; told_rec = v;
+                if (VirtualQuery(AT(v), q, 28) < 28 || q[4] != 0x1000 || (q[5] & 0x101)) break;
+                LINE(o); s(&o, "CRASH: a register holds the record of model "); n(&o, id); s(&o, "; its data in memory: "); s(&o, rd32(v + 0x1C) ? "yes" : "NO (nothing loaded for it)");
+                s(&o, ", load state "); n(&o, *(const u8 *)AT(0x8E4CC0 + id * 20 + 0x10)); s(&o, " (1 is loaded)"); SAY(o); break;
+            }
+        }
+    }
 #undef REG
     say("CRASH: passed on unchanged. If nothing follows, that was the end; lines after this mean something caught it and the game went on.", 0);
     return 0;
@@ -596,7 +619,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 6: plain object types too)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 8: more in a crash record)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
