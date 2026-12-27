@@ -13,6 +13,12 @@ safixes.log says.
 You need an ASI loader for part 1. If you play co-op or use CLEO or any other .asi mod, you already have one.
 
 
+Known clash: the CLEO script tramxtra.cs (tram extras; some mod packs ship it in the cleo folder). It hooks the
+game's code that picks a vehicle's extra parts with code kept in its own script memory, then ends itself, and the
+hooks stay behind pointing at memory that is free again. Alone the game often survives that; with co-op it crashes
+as soon as the first car is built after loading in. Leave that script out.
+
+
 1-fixes: safixes.asi and safixes.ini
 ------------------------------------
 Copy both to where your other .asi files are (the game's folder, or its "scripts" folder).
@@ -24,6 +30,10 @@ What it does, each with its own line in safixes.ini:
   - More room for the object types that map files define (plain 14000 to 30000, animated 92 to 500, timed 169 to 1000, breakable 70 to
     300, weapon models 51 to 200). A map mod that defines one too many crashes the game while it starts, at
     gta_sa.exe+0xc675a for animated objects. This is what Open Limit Adjuster was needed for in such packs.
+  - More things in view at once, 1000 to 10000: past 1000 the game writes over its own memory and crashes.
+  - More models drawn at once, 1000 to 6000, and more buildings, 13000 to 40000. With a dense map pack the game's
+    own 1000 fill up and it keeps taking the model away from something still in view: ground, walls and buildings
+    vanish and come back all the time.
   - More streaming memory (models and textures kept loaded): 256 MB instead of 50 with the usual 2 GB of address
     space, 512 MB once the exe has 4 GB (part 2). Fewer missing textures and "black" walls with texture mods.
     Every megabyte of it costs about three of address space on Windows, so it also watches what is free and pulls

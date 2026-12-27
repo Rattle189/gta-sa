@@ -25,7 +25,7 @@ static int inits; static void *last_init;
 
 static int as_loader, top_mb, fails, checks; static u32 tick;
 static struct { const char *key; int value; } overrides[32]; static int n_over;
-static char logged[8192];
+static char logged[65536];
 u32 GetModuleHandleA(const char *name) { return name ? 1 : 0x400000; }
 u32 GetProcAddress(u32 h, const char *name) { (void)h; return as_loader && !strcmp(name, "sa_loader_memstats") ? 1 : 0; }
 u32 GetModuleFileNameA(u32 h, char *out, u32 size) { (void)size; strcpy(out, h == 0x400000 ? "C:\\Games\\GTA\\gta_sa.exe" : "C:\\Games\\GTA\\scripts\\safixes.asi"); return (u32)strlen(out); }
@@ -56,14 +56,29 @@ u32 GetCurrentThreadId(void) { return 4242; }
 int FlushInstructionCache(u32 h, const void *at, u32 len) { (void)h; (void)at; (void)len; return 1; }
 u32 CreateFileA(const char *path, u32 a, u32 b, void *c, u32 how, u32 d, u32 e)
 {
-    (void)a; (void)b; (void)c; (void)d; (void)e;
+    (void)b; (void)c; (void)d; (void)e;
+    if (a == 0x80000000u && how == 3 && !strcmp(path, "C:\\Games\\GTA\\gta_sa.exe")) return 9;   /* the game's file, opened to read and never to write */
     if (strcmp(path, "C:\\Games\\GTA\\scripts\\safixes.log")) { printf("FAIL: log written to %s\n", path); fails++; }
     if (how == 2) logged[0] = 0;
     return 7;
 }
-u32 SetFilePointer(u32 h, int a, int *b, u32 c) { (void)h; (void)a; (void)b; (void)c; return 0; }
+static u32 disk_pos;
+u32 SetFilePointer(u32 h, int a, int *b, u32 c) { (void)h; (void)b; if (c == 0) disk_pos = (u32)a; return 0; }
 int WriteFile(u32 h, const void *data, u32 len, u32 *done, void *o) { (void)h; (void)o; strncat(logged, data, len); *done = len; return 1; }
 int CloseHandle(u32 h) { (void)h; return 1; }
+/* gta_sa.exe "on disk": the game as it is in memory, behind a header with one section, except for the bytes a test says a mod changed */
+static u32 disk_was_at; static u8 disk_was[8]; static int disk_was_len;
+int ReadFile(u32 h, void *to, u32 len, u32 *done, void *o)
+{
+    (void)h; (void)o; u8 *out = to;
+    for (u32 i = 0; i < len; i++) {
+        u32 off = disk_pos + i;
+        if (off < 0x400) { static u8 head[0x400]; u32 v; memset(head, 0, sizeof head); v = 0x80; memcpy(head + 0x3c, &v, 4); head[0x86] = 1; head[0x94] = 0xe0;
+            u32 sec = 0x80 + 24 + 0xe0; v = 0x1000; memcpy(head + sec + 12, &v, 4); v = 0x8ff000; memcpy(head + sec + 16, &v, 4); v = 0x400; memcpy(head + sec + 20, &v, 4); out[i] = head[off]; }
+        else { u32 va = off - 0x400 + 0x401000; out[i] = disk_was_len && va >= disk_was_at && va < disk_was_at + (u32)disk_was_len ? disk_was[va - disk_was_at] : *AT(va); }
+    }
+    *done = len; return 1;
+}
 
 #define W(at, ...) do { const u8 b_[] = { __VA_ARGS__ }; memcpy(AT(at), b_, sizeof b_); } while (0)
 static void w32(u32 at, u32 v) { memcpy(AT(at), &v, 4); }
@@ -74,6 +89,8 @@ static void fresh_game(int flag)
     W(0x400000, 'M', 'Z'); w32(0x40003c, 0x80); w32(0x400080, 0x4550); w32(0x4000d0, 0x900000); *(u16 *)AT(0x400096) = (u16)(0x10f | (flag ? 0x20 : 0));
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) { *AT(limits[i].at) = 0x68; w32(limits[i].at + 1, limits[i].was); }
     W(0x5b8fe3, 0x6a, 50);
+    { static const u32 l[] = { 0x5534f5, 0x553923, 0x553cb3 }, e[] = { 0x553529, 0x553944, 0x553a53, 0x553b03 }; for (int i = 0; i < 3; i++) w32(l[i], 0xB748F8); for (int i = 0; i < 4; i++) w32(e[i], 0xB75898); w32(0xB76844, 0); w32(0xB76840, 0); }
+    W(0x5b8e54, 0x68); w32(0x5b8e55, 12000); W(0x5b8eaf, 0xb9); w32(0x5b8eb0, 12000); w32(0x9654F8, 0x9654FC);
     for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) {     /* each store's hand-out routine, its count at zero and its records as the game makes them */
         struct store *st = &stores[i]; u32 fn = st->fn;
         W(fn, 0xa1); w32(fn + 1, st->count_at); memcpy(AT(fn + 5), st->mid, st->mid_len); W(fn + 0xB, 0x81, 0xc6); w32(fn + 0xD, st->base);
@@ -110,6 +127,9 @@ int main(void)
     fresh_game(0); run("stock exe, 2 GB");
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) check(*AT(limits[i].at) == 0x68 && rd32(limits[i].at + 1) == limits[i].now, limits[i].what);
     check(AT(0x5b8fe3)[0] == 0x6a && AT(0x5b8fe3)[1] == 127, "vehicle structures");
+    check(rd32(0x5534f5) != 0xB748F8 && rd32(0x5534f5) == rd32(0x553923) && rd32(0x553923) == rd32(0x553cb3) && rd32(0x553529) == rd32(0x553b03) && rd32(0x553944) == rd32(0x553a53)
+          && rd32(0x553529) - rd32(0x5534f5) >= 40000 && strstr(logged, "things in view at once raised from 1000 to 10000") != 0, "things in view: both lists moved, every use");
+    check(rd32(0x5b8e55) == 72000 && rd32(0x5b8eb0) == 72000 && strstr(logged, "models drawn at once raised from 1000 to 6000") != 0, "models drawn at once: both sizes");
     check(rd32(0x5b8e6a) == 256u << 20 && rd32(0x5b8e66) == 0x8A5A80, "streaming 256 on 2 GB");
     check(*AT(0x4099c0) == 0x7c && *AT(0x40e115) == 0x7d, "comparisons untouched below 2048");
     {   /* the game's routine, as it would now run: string the records together and end the list */
@@ -178,7 +198,7 @@ int main(void)
     fresh_game(1); top_mb = 4096; 
     fresh_game(1); top_mb = 4096; set("MemoryMB", 600); run("4 GB, 600 MB asked for");
     check(rd32(0x5b8e6a) == 600u << 20 && strstr(logged, "WARNING") == 0, "no warning for a size that fits");
-    fresh_game(1); top_mb = 4096; set("LowSpaceFreeMB", 0); set("Variety", 0); run("4 GB, watch and traffic off");
+    fresh_game(1); top_mb = 4096; set("LowSpaceFreeMB", 0); set("Variety", 0); set("DrawnAtOnce", 0); set("VisibleAtOnce", 0); run("4 GB, watch and traffic off");
     check(rd32(HUD_CALL + 1) == HUD_DRAW - (HUD_CALL + 5) && !guard_on && strstr(logged, "low-space watch off (safixes.ini)") != 0, "HUD call untouched when nothing needs it");
     fresh_game(1); top_mb = 4096; set("Variety", 0); run("4 GB, traffic off, watch on");
     check(rd32(HUD_CALL + 1) == (u32)(uptr)hud_hook - (HUD_CALL + 5) && guard_on && !traffic_on, "HUD call taken for the watch alone");
@@ -196,7 +216,7 @@ int main(void)
 
     fresh_game(0);
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) set(limits[i].key, 0);
-    set("VehicleStructures", 0); set("EntityReferences", 0); for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) set(stores[i].key, 0); set("MemoryMB", 0); set("MenuCountsAsPause", 0); set("Variety", 0); set("LowSpaceFreeMB", 0);
+    set("VehicleStructures", 0); set("DrawnAtOnce", 0); set("VisibleAtOnce", 0); set("EntityReferences", 0); for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) set(stores[i].key, 0); set("MemoryMB", 0); set("MenuCountsAsPause", 0); set("Variety", 0); set("LowSpaceFreeMB", 0);
     {   static u8 before[0x900000]; memcpy(before, AT(0x400000), sizeof before);
         run("everything switched off in safixes.ini");
         check(!memcmp(before, AT(0x400000), sizeof before), "nothing changed when everything is off");
@@ -258,7 +278,11 @@ int main(void)
         memset(AT(STACK), 0, 0x8000); w32(STACK + 4, 0x53BF10); w32(STACK + 8, 0x12345); w32(STACK + 0x20, 0x748DA5); w32(STACK + 0x30, 0xA10000);
         u32 *info[2] = { rec, ctx };
         ctx[0xA4 / 4] = 0xB22CE4; w32(0xA9B0C8 + 418 * 4, 0xB22CE4); w32(0xB22CE4 + 0x1C, 0); *AT(0x8E4CC0 + 418 * 20 + 0x10) = 0;
+        /* a mod's jump in the model code, and a changed entry in the model's table of routines */
+        w32(0xB22CE4, 0x85C5C8); memcpy(disk_was, AT(0x4C9687), 5); disk_was_at = 0x4C9687; disk_was_len = 5; *AT(0x4C9687) = 0xe9; w32(0x4C9688, 0x748DA5 - 0x4C968C);
         int r = on_fault(info); printf("%s", strstr(logged, "CRASH"));
+        check(strstr(logged, "CRASH: the game at 0x004c9687 is not what gta_sa.exe holds") != 0 && strstr(logged, ", a jump to gta_sa.exe+0x00348da5") != 0, "recorder: a change in the code against the file, and where its jump leads");
+        memcpy(AT(0x4C9687), disk_was, 5); disk_was_len = 0;
         check(strstr(logged, "CRASH: a register holds the record of model 418; its data in memory: NO (nothing loaded for it), load state 0") != 0, "recorder: a model's record in a register, and whether it is loaded");
         check(r == 0, "recorder passes the fault on");
         check(strstr(logged, "CRASH: bad memory access (0xc0000005) at gta_sa.exe+0x000c5a3d, writing 0x00000008, thread 4242") != 0, "recorder: what and where");
