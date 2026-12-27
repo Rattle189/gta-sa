@@ -128,7 +128,7 @@ static void raise_limits(void)
 
 /* ---- room: model stores -----------------------------------------------------------------------
  * Every object type a map file defines gets a record from a fixed store, one store per kind: 92 for animated objects
- * ("anim" lines), 169 for timed ones, 70 for breakable ones, 51 for weapons. A map mod that defines one more makes the
+ * ("anim" lines), 169 for timed ones, 70 for breakable ones, 14000 for plain ones, 51 for weapons. A map mod that defines one more makes the
  * game take the record after the last, which is the next store's memory; it then calls through a table pointer that
  * is not there and dies while reading its .ide files (seen: 0x4c675a, reading 0x18, at the 93rd animated object).
  * The stores are plain arrays that the game also walks when it shuts down, so they are not moved. Instead the
@@ -142,14 +142,15 @@ static void raise_limits(void)
 #endif
 #define MODEL_TABLE 0xA9B0C8u
 static struct store {
-    u32 fn, count_at, base, size, own; u8 mid;               /* mid: the byte that differs in "lea esi, [eax+eax*N]" */
+    u32 fn, count_at, base, size, own; u8 mid_len, mid[6];   /* mid: the instructions between the routine's first and the one that holds the store's address */
     const char *key, *what; int def;
-    u32 extra_at, extra_cap, extra_n, on; int have_tmpl, told, told_full, told_moved; u8 tmpl[0x28];
+    u32 extra_at, extra_cap, extra_n, on; int have_tmpl, tried_tmpl, told, told_full, told_moved; u8 tmpl[0x28];
 } stores[] = {
-    { 0x4c6740, 0xB1E958, 0xB1E95C, 0x24, 92, 0xc0, "AnimatedObjects", "animated objects", 500, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
-    { 0x4c66b0, 0xB1C960, 0xB1C964, 0x24, 169, 0xc0, "TimedObjects", "timed objects", 1000, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
-    { 0x4c6650, 0xB1BF58, 0xB1BF5C, 0x24, 70, 0xc0, "BreakableObjects", "breakable objects", 300, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
-    { 0x4c6710, 0xB1E158, 0xB1E15C, 0x28, 51, 0x80, "WeaponModels", "weapon models", 200, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c6740, 0xB1E958, 0xB1E95C, 0x24, 92, 5, { 0x56, 0x8d, 0x34, 0xc0, 0x40 }, "AnimatedObjects", "animated objects", 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c66b0, 0xB1C960, 0xB1C964, 0x24, 169, 5, { 0x56, 0x8d, 0x34, 0xc0, 0x40 }, "TimedObjects", "timed objects", 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c6650, 0xB1BF58, 0xB1BF5C, 0x24, 70, 5, { 0x56, 0x8d, 0x34, 0xc0, 0x40 }, "BreakableObjects", "breakable objects", 300, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c6620, 0xAAE950, 0xAAE954, 0x20, 14000, 6, { 0x56, 0x8b, 0xf0, 0xc1, 0xe6, 0x05 }, "ObjectTypes", "plain object types", 30000, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c6710, 0xB1E158, 0xB1E15C, 0x28, 51, 5, { 0x56, 0x8d, 0x34, 0x80, 0x40 }, "WeaponModels", "weapon models", 200, 0, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
 };
 static u32 exe_top_for_stores;
 static void *store_add(struct store *st, int id)
@@ -160,7 +161,8 @@ static void *store_add(struct store *st, int id)
         p = base + count * st->size;
         count++; memcpy(AT(count_at), &count, 4);
     } else {
-        if (!st->have_tmpl && count == 0) {                  /* nothing handed out yet: the last record is as the game made it */
+        if (!st->tried_tmpl && count < st->own) {            /* the first call ever: the store's last record is still as the game made it */
+            st->tried_tmpl = 1;
             memcpy(st->tmpl, AT(base + (st->own - 1) * st->size), st->size);
             u32 table; memcpy(&table, st->tmpl, 4);
             st->have_tmpl = table >= 0x401000 && table < exe_top_for_stores;
@@ -187,10 +189,11 @@ static void *store_add(struct store *st, int id)
 static void *__cdecl add_animated(int id) { return store_add(&stores[0], id); }
 static void *__cdecl add_timed(int id) { return store_add(&stores[1], id); }
 static void *__cdecl add_breakable(int id) { return store_add(&stores[2], id); }
-static void *__cdecl add_weapon(int id) { return store_add(&stores[3], id); }
+static void *__cdecl add_plain(int id) { return store_add(&stores[3], id); }
+static void *__cdecl add_weapon(int id) { return store_add(&stores[4], id); }
 static void widen_stores(u32 exe_end)
 {
-    static void *(__cdecl *const takers[])(int) = { add_animated, add_timed, add_breakable, add_weapon };
+    static void *(__cdecl *const takers[])(int) = { add_animated, add_timed, add_breakable, add_plain, add_weapon };
     exe_top_for_stores = exe_end;
     for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) {
         struct store *st = &stores[i];
@@ -199,17 +202,16 @@ static void widen_stores(u32 exe_end)
         if (want <= 0) { s(&o, " left alone (safixes.ini)"); SAY(o); continue; }
         if ((u32)want <= st->own || want > 100000) want = st->def;
         const u8 *q = AT(st->fn);
-        const u8 mid[5] = { 0x56, 0x8d, 0x34, st->mid, 0x40 };   /* push esi / lea esi, [eax+eax*N] / inc eax */
-        if (q[0] != 0xa1 || rd32(st->fn + 1) != st->count_at || !same(q + 5, mid, 5) || rd32(st->fn + 0xD) != st->base) {
+        if (q[0] != 0xa1 || rd32(st->fn + 1) != st->count_at || !same(q + 5, st->mid, st->mid_len) || rd32(st->fn + 0xD) != st->base) {
             s(&o, " left alone: the game's own "); n(&o, st->own); s(&o, " are not there (another mod changed the store, or this is not 1.0 US)"); SAY(o); continue;
         }
         st->extra_cap = (u32)want - st->own;
         st->extra_at = VirtualAlloc(0, st->extra_cap * st->size, 0x3000, 4);
         if (!st->extra_at) { s(&o, " NOT raised: no memory for the extra room"); SAY(o); continue; }
-        u8 jmp[5] = { 0xe9, 0, 0, 0, 0 };
+        u8 jmp[6] = { 0xe9, 0, 0, 0, 0, 0x90 };
         u32 rel = (u32)(uptr)takers[i] - (st->fn + 5 + 5);
         memcpy(jmp + 1, &rel, 4);
-        if (poke(st->fn + 5, jmp, 5)) { st->on = 1; s(&o, " raised from "); n(&o, st->own); s(&o, " to "); n(&o, (u32)want); }
+        if (poke(st->fn + 5, jmp, st->mid_len)) { st->on = 1; s(&o, " raised from "); n(&o, st->own); s(&o, " to "); n(&o, (u32)want); }
         else s(&o, " NOT changed: Windows refused the write");
         SAY(o);
     }
@@ -461,7 +463,7 @@ static void report_in_force(void)
         SAY(o);
     }
     {   /* how many object types each kind has defined, against the room for it */
-        static const struct { u32 count_at, own; const char *what; } fixed[] = { { 0xAAE950, 14000, "plain objects" }, { 0xB1F650, 212, "vehicles" }, { 0xB478F8, 278, "peds" } };
+        static const struct { u32 count_at, own; const char *what; } fixed[] = { { 0xB1F650, 212, "vehicles" }, { 0xB478F8, 278, "peds" } };
         LINE(o); s(&o, "in force: model stores:");
         for (u32 i = 0; i < sizeof fixed / sizeof fixed[0]; i++) { s(&o, i ? ", " : " "); s(&o, fixed[i].what); s(&o, " "); n(&o, rd32(fixed[i].count_at)); s(&o, "/"); n(&o, fixed[i].own); }
         for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) {
@@ -594,7 +596,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 5: crash recorder, model stores)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 6: plain object types too)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {

@@ -76,10 +76,10 @@ static void fresh_game(int flag)
     W(0x5b8fe3, 0x6a, 50);
     for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) {     /* each store's hand-out routine, its count at zero and its records as the game makes them */
         struct store *st = &stores[i]; u32 fn = st->fn;
-        W(fn, 0xa1); w32(fn + 1, st->count_at); W(fn + 5, 0x56, 0x8d, 0x34, st->mid, 0x40, 0x8d, 0x34, 0xb5); w32(fn + 0xD, st->base);
+        W(fn, 0xa1); w32(fn + 1, st->count_at); memcpy(AT(fn + 5), st->mid, st->mid_len); W(fn + 0xB, 0x81, 0xc6); w32(fn + 0xD, st->base);
         w32(st->count_at, 0);
         for (u32 k = 0; k < st->own; k++) { memset(AT(st->base + k * st->size), 0, st->size); w32(st->base + k * st->size, 0x85BD30); w32(st->base + k * st->size + 8, 0xffffffff); }
-        st->extra_at = st->extra_cap = st->extra_n = st->on = 0; st->have_tmpl = st->told = st->told_full = st->told_moved = 0;
+        st->extra_at = st->extra_cap = st->extra_n = st->on = 0; st->have_tmpl = st->tried_tmpl = st->told = st->told_full = st->told_moved = 0;
     }
     W(0x5719b0, 0xb8); w32(0x5719b1, 0xB9B9A8); W(0x5719ba, 0xba); w32(0x5719bb, 3000); W(0x5719d1, 0xc7, 0x05); w32(0x5719d3, 0xBA1760);
     W(0x5b8e64, 0xc7, 0x05); w32(0x5b8e66, 0x8A5A80); w32(0x5b8e6a, 0x3200000);
@@ -88,7 +88,7 @@ static void fresh_game(int flag)
     W(0x4eb9d9, 0xa0,0x49,0xcb,0xb7,0x00, 0x84,0xc0, 0x75,0x19, 0xa0,0x48,0xcb,0xb7,0x00, 0x84,0xc0, 0x75,0x10);
     W(0x4e82a4, 0x8a,0x15,0x49,0xcb,0xb7,0x00, 0x84,0xd2, 0x75,0x13, 0x8a,0x15,0x48,0xcb,0xb7,0x00, 0x84,0xd2, 0x75,0x09);
     W(HUD_CALL, 0xE8); w32(HUD_CALL + 1, HUD_DRAW - (HUD_CALL + 5));
-    w32(0xAAE950, 0); w32(0xB1F650, 0); w32(0xB478F8, 0); memset(AT(0xB74480), 0, 0x48); memset(AT(0xA9B0C8), 0, 4 * 700);
+    w32(0xB1F650, 0); w32(0xB478F8, 0); memset(AT(0xB74480), 0, 0x48); memset(AT(0xA9B0C8), 0, 4 * 700);
     n_over = 0; as_loader = 0; top_mb = 2048; hud_draw_before = 0; stream_set = 0; fake_free_mb = 1500; fake_block_mb = 500; w32(STREAM_LIMIT, 0); w32(STREAM_USED, 0);
 }
 static void set(const char *key, int value) { overrides[n_over].key = key; overrides[n_over++].value = value; }
@@ -238,6 +238,15 @@ int main(void)
         w32(st->count_at, 0); add_animated(3000); check(st->extra_n == 0 && rd32(st->count_at) == 1, "store: starts afresh with the game");
         w32(st->fn + 1, 0xC00000); w32(st->fn + 0xD, 0xC00004); w32(0xC00000, 7); p = add_animated(3001);
         check((u32)(uptr)p == 0xC00004 + 7 * st->size && rd32(0xC00000) == 8 && strstr(logged, "another mod moved this store") != 0, "store: a store moved by another mod afterwards is followed"); }
+    /* plain object types: the game itself puts a few in before the routine is first called */
+    fresh_game(1); top_mb = 4096; set("ObjectTypes", 14010); run("4 GB, then 14005 plain object types");
+    {   struct store *st = &stores[3]; u32 after = st->base + st->own * st->size, guard = rd32(after);
+        check(*AT(st->fn + 5) == 0xe9 && *AT(st->fn + 10) == 0x90 && rd32(st->fn + 0xD) == st->base, "plain store: six bytes taken over");
+        w32(st->count_at, 6);
+        for (int id = 0; id < 14005 - 6; id++) add_plain(1000 + id % 15000);
+        check(rd32(st->count_at) == 14000 && st->extra_n == 5 && rd32(after) == guard && rd32(st->extra_at + 4 * st->size) == 0x85BD30, "plain store: 14000 of the game's, then ours");
+        report_in_force(); check(strstr(logged, "plain object types 14005/14010") != 0, "plain store: use in the report"); }
+
     fresh_game(1); W(stores[0].fn + 0xD, 0x11, 0x22, 0x33, 0x44); run("a store another mod already moved");
     check(*AT(stores[0].fn + 5) == 0x56 && strstr(logged, "animated objects left alone: the game's own 92 are not there") != 0 && *AT(stores[1].fn + 5) == 0xe9, "store: stand down for a store already changed");
 
