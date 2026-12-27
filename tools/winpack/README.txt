@@ -39,6 +39,11 @@ the pool sizes and the streaming limit the game really runs with. If those are n
 changed them afterwards. If another mod sets the streaming memory, lower it there: with Direct3D 9, more than about
 1024 MB does not fit in 4 GB. The low-space watch still guards that mod's limit.
 
+If the game crashes, safixes.log has it: lines starting with "CRASH:" say what kind of fault, in which file and
+where, and the trail of calls that led there. The plugin only notes the fault and passes it on. A last line about
+"ExitProcess" means the game closed or something ended it on purpose; no such line and no CRASH means it was killed
+outright. Send us the whole file.
+
 If the game does not start with it: take safixes.asi out again, and send us safixes.log.
 
 

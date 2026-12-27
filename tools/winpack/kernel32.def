@@ -15,3 +15,4 @@ CreateFileA@28
 SetFilePointer@16
 WriteFile@20
 CloseHandle@4
+GetCurrentThreadId@0

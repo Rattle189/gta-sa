@@ -28,6 +28,7 @@ IMP(u32) VirtualQuery(const void *, void *, u32);
 IMP(void) GetSystemInfo(void *);
 IMP(u32) GetTickCount(void);
 IMP(u32) GetCurrentProcess(void);
+IMP(u32) GetCurrentThreadId(void);
 IMP(int) FlushInstructionCache(u32, const void *, u32);
 IMP(u32) CreateFileA(const char *, u32, u32, void *, u32, u32, u32);
 IMP(u32) SetFilePointer(u32, int, int *, u32);
@@ -418,10 +419,75 @@ static void take_hud_call(u32 exe, u32 exe_end)
     if (why) traffic_on = guard_on = 0;
 }
 
+/* ---- crash recorder ----------------------------------------------------------------------------
+ * Windows tells this handler about every fault in the process before anyone else gets it. For the kinds that end a
+ * game (a bad read or write, a bad instruction, a division by zero, a stack that ran out) it writes to safixes.log
+ * what Windows' Event Viewer would have said, and more: where, in which module, what was touched, the registers and
+ * the trail of calls on the stack. Then it passes the fault on untouched, so the game, a crash reporter or Windows
+ * deals with it exactly as before. A mod that tests memory by faulting on purpose and carrying on shows up here too:
+ * such a record is followed by more log lines or by more play. Twelve records at most. */
+static void hex(struct out *o, u32 v) { static const char d[] = "0123456789abcdef"; s(o, "0x"); for (int i = 28; i >= 0 && o->p < o->end; i -= 4) *o->p++ = d[(v >> i) & 15]; *o->p = 0; }
+static int where(struct out *o, u32 addr)                    /* "module+0xoffset", or the bare address; 1 when it is code in a module */
+{
+    static char path[300];
+    u32 m[7];
+    if (VirtualQuery(AT(addr), m, 28) < 28 || m[4] != 0x1000 || m[6] != 0x1000000 || !m[1]) { hex(o, addr); return 0; }
+    u32 len = GetModuleFileNameA(m[1], path, sizeof path - 1), from = 0;
+    if (!len || len >= sizeof path) { hex(o, addr); return 0; }
+    for (u32 i = 0; i < len; i++) if (path[i] == '\\' || path[i] == '/') from = i + 1;
+    s(o, path + from); s(o, "+"); hex(o, addr - m[1]);
+    return (m[5] & 0xF0) != 0;                               /* one of the execute protections */
+}
+static int crash_seen;
+static int __stdcall on_fault(u32 **info)
+{
+    const u32 *rec = info[0], *ctx = info[1];
+    u32 code = rec[0];
+    const char *kind = code == 0xC0000005u ? "bad memory access" : code == 0xC00000FDu ? "stack ran out" : code == 0xC000001Du ? "bad instruction" :
+                       code == 0xC0000094u ? "division by zero" : code == 0xC0000096u ? "instruction not allowed" : code == 0xC0000006u ? "a file's page could not be read" :
+                       code == 0xC0000409u ? "stack check failed" : code == 0xC0000374u ? "heap damaged" : 0;
+    if (!kind || crash_seen >= 12) return 0;                 /* 0: keep looking for a handler, as if this one were not here */
+    crash_seen++;
+    {   LINE(o); s(&o, "CRASH: "); s(&o, kind); s(&o, " ("); hex(&o, code); s(&o, ") at "); where(&o, rec[3]);
+        if (code == 0xC0000005u && rec[4] >= 2) { s(&o, rec[5] == 1 ? ", writing " : rec[5] == 8 ? ", running " : ", reading "); hex(&o, rec[6]); }
+        s(&o, ", thread "); n(&o, GetCurrentThreadId()); SAY(o); }
+    if (code == 0xC00000FDu || !ctx) return 0;               /* with the stack gone, say no more */
+    const u8 *c = (const u8 *)ctx;
+#define REG(off) (*(const u32 *)(c + (off)))
+    {   LINE(o); s(&o, "CRASH: eax "); hex(&o, REG(0xB0)); s(&o, " ebx "); hex(&o, REG(0xA4)); s(&o, " ecx "); hex(&o, REG(0xAC)); s(&o, " edx "); hex(&o, REG(0xA8));
+        s(&o, " esi "); hex(&o, REG(0xA0)); s(&o, " edi "); hex(&o, REG(0x9C)); s(&o, " ebp "); hex(&o, REG(0xB4)); s(&o, " esp "); hex(&o, REG(0xC4)); SAY(o); }
+    {   /* the trail: every word on the stack that points into a module's code, nearest first. Some are stale leftovers, most are the callers. */
+        u32 sp = REG(0xC4) & ~3u, m[7], found = 0;
+        if (VirtualQuery(AT(sp), m, 28) >= 28 && m[4] == 0x1000 && !(m[5] & 0x101)) {
+            u32 end = m[0] + m[3]; if (end - sp > 4096 * 4) end = sp + 4096 * 4;
+            LINE(o); s(&o, "CRASH: called from");
+            for (u32 at = sp; at + 4 <= end && found < 14 && o.p + 48 < o.end; at += 4) {
+                u32 v = rd32(at), q[7];
+                if (v < 0x10000 || VirtualQuery(AT(v), q, 28) < 28 || q[4] != 0x1000 || q[6] != 0x1000000 || !(q[5] & 0xF0)) continue;
+                s(&o, found++ ? ", " : " "); where(&o, v);
+            }
+            if (found) SAY(o);
+        }
+    }
+#undef REG
+    say("CRASH: passed on unchanged. If nothing follows, that was the end; lines after this mean something caught it and the game went on.", 0);
+    return 0;
+}
+static void record_crashes(void)
+{
+    if (!setting("log", "Crashes", 1)) { say("crash recorder off (safixes.ini)", 0); return; }
+    /* looked up by name, so that a system without it still loads the plugin */
+    u32 (__stdcall *add)(u32, void *) = (u32 (__stdcall *)(u32, void *))(uptr)GetProcAddress(GetModuleHandleA("kernel32.dll"), "AddVectoredExceptionHandler");
+    if (add && add(1, (void *)on_fault)) say("crash recorder on (a fault is written here, then passed on unchanged)", 0);
+    else say("crash recorder off: this system does not offer it", 0);
+}
+
 /* ---- start ------------------------------------------------------------------------------------ */
 int __stdcall DllMain(u32 self, u32 reason, void *reserved)
 {
-    (void)reserved;
+    /* 0: the plugin is being unloaded. With "reserved" set that is the process ending through ExitProcess: the game closing, or a mod or crash
+     * reporter ending it. A process that is killed outright, or dies in a crash nobody caught, never gets here. */
+    if (reason == 0 && reserved && dir_len) say(crash_seen ? "the process is ending through ExitProcess, after the fault above" : "the process is ending through ExitProcess (the game closed, or something ended it on purpose)", 0);
     if (reason != 1) return 1;
     u32 len = GetModuleFileNameA(self, dir, 520);
     if (len && len < 520) {
@@ -429,7 +495,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 4: crash recorder)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
@@ -450,6 +516,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (address_space_mb < 2100) s(&o, flag ? " (Windows still gives 2 GB: a 32-bit Windows needs its own switch for more)" : " (run set-laa.bat to give the game 4 GB)");
         SAY(o);
     }
+    record_crashes();
     raise_limits();
     raise_references();
     raise_streaming();

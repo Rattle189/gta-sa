@@ -25,7 +25,7 @@ static struct { const char *key; int value; } overrides[16]; static int n_over;
 static char logged[8192];
 u32 GetModuleHandleA(const char *name) { return name ? 1 : 0x400000; }
 u32 GetProcAddress(u32 h, const char *name) { (void)h; return as_loader && !strcmp(name, "sa_loader_memstats") ? 1 : 0; }
-u32 GetModuleFileNameA(u32 h, char *out, u32 size) { (void)h; (void)size; strcpy(out, "C:\\Games\\GTA\\scripts\\safixes.asi"); return (u32)strlen(out); }
+u32 GetModuleFileNameA(u32 h, char *out, u32 size) { (void)size; strcpy(out, h == 0x400000 ? "C:\\Games\\GTA\\gta_sa.exe" : "C:\\Games\\GTA\\scripts\\safixes.asi"); return (u32)strlen(out); }
 u32 GetPrivateProfileIntA(const char *sec, const char *key, int def, const char *file)
 {
     (void)sec;
@@ -42,12 +42,14 @@ u32 VirtualQuery(const void *at, void *out, u32 size)
 {
     u32 a = (u32)(uptr)at, *m = out, top = (u32)(((unsigned long long)top_mb << 20) - 0x10000), piece = fake_block_mb << 20, period = piece + 0x10000;
     u32 start = top - (fake_free_mb / fake_block_mb) * period;
-    (void)size; memset(m, 0, 28);
+    (void)size; memset(m, 0, 28); m[0] = a & ~0xfffu;
+    if (a >= 0x401000 && a < 0x856000) { m[1] = 0x400000; m[3] = 0x856000 - a; m[4] = 0x1000; m[5] = 0x20; m[6] = 0x1000000; return 28; }   /* the game's code */
     if (a < start) { m[3] = start - a; m[4] = 0x1000; m[5] = 4; }
     else if (a < top) { u32 in = (a - start) % period; if (in < piece) { m[3] = piece - in; m[4] = 0x10000; } else { m[3] = period - in; m[4] = 0x1000; } }
     return 28;
 }
 u32 GetCurrentProcess(void) { return 0xffffffffu; }
+u32 GetCurrentThreadId(void) { return 4242; }
 int FlushInstructionCache(u32 h, const void *at, u32 len) { (void)h; (void)at; (void)len; return 1; }
 u32 CreateFileA(const char *path, u32 a, u32 b, void *c, u32 how, u32 d, u32 e)
 {
@@ -207,6 +209,24 @@ int main(void)
         w32(0xA9B0C8 + 4 * 401, MODELS + 0x100); w32(MODELS + 0x100, 0x12345678); *(short *)AT(MODELS + 0x152) = 10;
         w32(0xB74494, 0); traffic_told = 0; tick = 900000; traffic_tick(); tick += 2000; traffic_tick();
         check(*(short *)AT(MODELS + 0x52) == 10 && strstr(logged, "vehicle model table is not as 1.0 US has it") != 0, "traffic: a foreign model table is not written to"); }
+
+    /* the crash recorder: a write to address 8 from the game's code, called from two places in it */
+    fresh_game(1); top_mb = 4096; run("4 GB, then a fault");
+    {   u32 rec[20] = { 0xC0000005u, 0, 0, 0x4C5A3D, 2, 1, 8 }, ctx[60]; memset(ctx, 0, sizeof ctx);
+        enum { STACK = 0xB00000 };
+        ctx[0xB0 / 4] = 0x11111111; ctx[0xC4 / 4] = STACK; ctx[0xB4 / 4] = STACK + 0x40;
+        memset(AT(STACK), 0, 0x8000); w32(STACK + 4, 0x53BF10); w32(STACK + 8, 0x12345); w32(STACK + 0x20, 0x748DA5); w32(STACK + 0x30, 0xA10000);
+        u32 *info[2] = { rec, ctx };
+        int r = on_fault(info); printf("%s", strstr(logged, "CRASH"));
+        check(r == 0, "recorder passes the fault on");
+        check(strstr(logged, "CRASH: bad memory access (0xc0000005) at gta_sa.exe+0x000c5a3d, writing 0x00000008, thread 4242") != 0, "recorder: what and where");
+        check(strstr(logged, "eax 0x11111111") != 0 && strstr(logged, "esp 0x00b00000") != 0, "recorder: registers");
+        check(strstr(logged, "called from gta_sa.exe+0x0013bf10, gta_sa.exe+0x00348da5\r\n") != 0, "recorder: only code addresses in the trail");
+        u32 cpp[20] = { 0xE06D7363u }; u32 *info2[2] = { cpp, ctx }; int before = crash_seen;
+        check(on_fault(info2) == 0 && crash_seen == before, "recorder: a C++ exception is not a crash");
+        for (int i = 0; i < 20; i++) on_fault(info);
+        check(crash_seen == 12, "recorder: twelve records at most");
+        plugin_main(1, 0, (void *)1); check(strstr(logged, "ending through ExitProcess, after the fault above") != 0, "exit note"); }
 
     printf("\n%d checks, %d failed\n", checks, fails);
     return fails != 0;
