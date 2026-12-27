@@ -21,6 +21,9 @@ What it does, each with its own line in safixes.ini:
   - More room in the game's pools (tasks, events, collision models, links, objects, dummies and others) and for its
     entity reference records, 3000 to 24000. Full pools are what crashes the game with more people, bigger maps and
     longer draw distances; the reference records running out is a known cause of crashes in explosions.
+  - More room for the object types that map files define (animated 92 to 500, timed 169 to 1000, breakable 70 to
+    300, weapon models 51 to 200). A map mod that defines one too many crashes the game while it starts, at
+    gta_sa.exe+0xc675a for animated objects. This is what Open Limit Adjuster was needed for in such packs.
   - More streaming memory (models and textures kept loaded): 256 MB instead of 50 with the usual 2 GB of address
     space, 512 MB once the exe has 4 GB (part 2). Fewer missing textures and "black" walls with texture mods.
     Every megabyte of it costs about three of address space on Windows, so it also watches what is free and pulls
@@ -34,7 +37,15 @@ another version of the game has something else, that place is left alone and saf
 limit adjuster keeps a pool, set that pool to 0 in safixes.ini.
 
 After a start, read safixes.log beside the plugin. It lists every change, and its second line says how much address
-space the game has and whether the large-address flag is set.
+space the game has and whether the large-address flag is set. Once the game is in the world it adds "in force" lines:
+the pool sizes and the streaming limit the game really runs with. If those are not this plugin's numbers, another mod
+changed them afterwards. If another mod sets the streaming memory, lower it there: with Direct3D 9, more than about
+1024 MB does not fit in 4 GB. The low-space watch still guards that mod's limit.
+
+If the game crashes, safixes.log has it: lines starting with "CRASH:" say what kind of fault, in which file and
+where, and the trail of calls that led there. The plugin only notes the fault and passes it on. A last line about
+"ExitProcess" means the game closed or something ended it on purpose; no such line and no CRASH means it was killed
+outright. Send us the whole file.
 
 If the game does not start with it: take safixes.asi out again, and send us safixes.log.
 

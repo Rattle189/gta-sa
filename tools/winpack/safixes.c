@@ -28,6 +28,7 @@ IMP(u32) VirtualQuery(const void *, void *, u32);
 IMP(void) GetSystemInfo(void *);
 IMP(u32) GetTickCount(void);
 IMP(u32) GetCurrentProcess(void);
+IMP(u32) GetCurrentThreadId(void);
 IMP(int) FlushInstructionCache(u32, const void *, u32);
 IMP(u32) CreateFileA(const char *, u32, u32, void *, u32, u32, u32);
 IMP(u32) SetFilePointer(u32, int, int *, u32);
@@ -125,11 +126,101 @@ static void raise_limits(void)
     }
 }
 
+/* ---- room: model stores -----------------------------------------------------------------------
+ * Every object type a map file defines gets a record from a fixed store, one store per kind: 92 for animated objects
+ * ("anim" lines), 169 for timed ones, 70 for breakable ones, 51 for weapons. A map mod that defines one more makes the
+ * game take the record after the last, which is the next store's memory; it then calls through a table pointer that
+ * is not there and dies while reading its .ide files (seen: 0x4c675a, reading 0x18, at the 93rd animated object).
+ * The stores are plain arrays that the game also walks when it shuts down, so they are not moved. Instead the
+ * routine that hands out a record is taken over: while the game's own store has room it does exactly what the game
+ * did; after that the record comes from extra room of ours, made as a copy of an unused record noted at the first
+ * call. The game's own count never goes past its store, so its shutdown walk stays inside it.
+ * The takeover sits on the five bytes after the routine's first instruction, where no number is that a limit
+ * adjuster would change. If one moves the store after us, we see it at the next call and do just what it asks. */
+#ifndef CALL_INIT
+#define CALL_INIT(p) ((void (__thiscall *)(void *))(uptr)rd32(rd32((u32)(uptr)(p)) + 0x18))(p)   /* the record's seventh virtual function: Init */
+#endif
+#define MODEL_TABLE 0xA9B0C8u
+static struct store {
+    u32 fn, count_at, base, size, own; u8 mid;               /* mid: the byte that differs in "lea esi, [eax+eax*N]" */
+    const char *key, *what; int def;
+    u32 extra_at, extra_cap, extra_n, on; int have_tmpl, told, told_full, told_moved; u8 tmpl[0x28];
+} stores[] = {
+    { 0x4c6740, 0xB1E958, 0xB1E95C, 0x24, 92, 0xc0, "AnimatedObjects", "animated objects", 500, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c66b0, 0xB1C960, 0xB1C964, 0x24, 169, 0xc0, "TimedObjects", "timed objects", 1000, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c6650, 0xB1BF58, 0xB1BF5C, 0x24, 70, 0xc0, "BreakableObjects", "breakable objects", 300, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+    { 0x4c6710, 0xB1E158, 0xB1E15C, 0x28, 51, 0x80, "WeaponModels", "weapon models", 200, 0, 0, 0, 0, 0, 0, 0, 0, { 0 } },
+};
+static u32 exe_top_for_stores;
+static void *store_add(struct store *st, int id)
+{
+    u32 count_at = rd32(st->fn + 1), base = rd32(st->fn + 0xD), count = rd32(count_at), p = 0;
+    if (count_at != st->count_at || base != st->base) {      /* another mod moved the store after us: its store, its rules */
+        if (!st->told_moved) { st->told_moved = 1; LINE(o); s(&o, "limits: "); s(&o, st->what); s(&o, ": another mod moved this store after this plugin; left to it"); SAY(o); }
+        p = base + count * st->size;
+        count++; memcpy(AT(count_at), &count, 4);
+    } else {
+        if (!st->have_tmpl && count == 0) {                  /* nothing handed out yet: the last record is as the game made it */
+            memcpy(st->tmpl, AT(base + (st->own - 1) * st->size), st->size);
+            u32 table; memcpy(&table, st->tmpl, 4);
+            st->have_tmpl = table >= 0x401000 && table < exe_top_for_stores;
+        }
+        if (count < st->own) {
+            st->extra_n = 0;                                 /* the game started its stores afresh */
+            p = base + count * st->size;
+            count++; memcpy(AT(count_at), &count, 4);
+        } else if (st->have_tmpl && st->extra_n < st->extra_cap) {
+            p = st->extra_at + st->extra_n * st->size;
+            memcpy(AT(p), st->tmpl, st->size);
+            st->extra_n++;
+            if (!st->told) { st->told = 1; LINE(o); s(&o, "limits: "); s(&o, st->what); s(&o, ": the game's own "); n(&o, st->own); s(&o, " are used up (model "); n(&o, (u32)id); s(&o, "); going on in this plugin's extra room. Without it the game would have crashed here"); SAY(o); }
+        } else {
+            if (!st->told_full) { st->told_full = 1; LINE(o); s(&o, "limits: "); s(&o, st->what); s(&o, " FULL at "); n(&o, st->own + st->extra_n); s(&o, " (model "); n(&o, (u32)id); s(&o, "): the game will crash now. Raise "); s(&o, st->key); s(&o, " in safixes.ini"); SAY(o); }
+            p = base + count * st->size;                     /* what the game would have done */
+            count++; memcpy(AT(count_at), &count, 4);
+        }
+    }
+    CALL_INIT(AT(p));
+    memcpy(AT(MODEL_TABLE + 4 * (u32)id), &p, 4);
+    return AT(p);
+}
+static void *__cdecl add_animated(int id) { return store_add(&stores[0], id); }
+static void *__cdecl add_timed(int id) { return store_add(&stores[1], id); }
+static void *__cdecl add_breakable(int id) { return store_add(&stores[2], id); }
+static void *__cdecl add_weapon(int id) { return store_add(&stores[3], id); }
+static void widen_stores(u32 exe_end)
+{
+    static void *(__cdecl *const takers[])(int) = { add_animated, add_timed, add_breakable, add_weapon };
+    exe_top_for_stores = exe_end;
+    for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) {
+        struct store *st = &stores[i];
+        LINE(o); s(&o, "limits: "); s(&o, st->what);
+        int want = setting("limits", st->key, st->def);
+        if (want <= 0) { s(&o, " left alone (safixes.ini)"); SAY(o); continue; }
+        if ((u32)want <= st->own || want > 100000) want = st->def;
+        const u8 *q = AT(st->fn);
+        const u8 mid[5] = { 0x56, 0x8d, 0x34, st->mid, 0x40 };   /* push esi / lea esi, [eax+eax*N] / inc eax */
+        if (q[0] != 0xa1 || rd32(st->fn + 1) != st->count_at || !same(q + 5, mid, 5) || rd32(st->fn + 0xD) != st->base) {
+            s(&o, " left alone: the game's own "); n(&o, st->own); s(&o, " are not there (another mod changed the store, or this is not 1.0 US)"); SAY(o); continue;
+        }
+        st->extra_cap = (u32)want - st->own;
+        st->extra_at = VirtualAlloc(0, st->extra_cap * st->size, 0x3000, 4);
+        if (!st->extra_at) { s(&o, " NOT raised: no memory for the extra room"); SAY(o); continue; }
+        u8 jmp[5] = { 0xe9, 0, 0, 0, 0 };
+        u32 rel = (u32)(uptr)takers[i] - (st->fn + 5 + 5);
+        memcpy(jmp + 1, &rel, 4);
+        if (poke(st->fn + 5, jmp, 5)) { st->on = 1; s(&o, " raised from "); n(&o, st->own); s(&o, " to "); n(&o, (u32)want); }
+        else s(&o, " NOT changed: Windows refused the write");
+        SAY(o);
+    }
+}
+
 /* ---- room: entity reference records --------------------------------------------------------------
  * 3000 in a fixed table, used only as a linked list. The routine at 0x5719b0 strings them together:
  * "mov eax, table / mov [free], eax / mov edx, 3000 / ... / mov [last record], 0". When the list runs dry a pointer
  * to an entity goes unrecorded and dangles once the entity is deleted, which crashes later in whatever still uses
  * it. The routine is pointed at a larger table of our own. */
+static u32 references_table, references_count;                /* what the routine was pointed at, when we did it */
 static void raise_references(void)
 {
     LINE(o);
@@ -143,7 +234,7 @@ static void raise_references(void)
     u32 count = (u32)want, table = VirtualAlloc(0, count * 8, 0x3000, 4);      /* MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE: zeroed */
     if (!table) { say("limits: entity reference records NOT raised: no memory for the table", 0); return; }
     u32 last = table + 8 * (count - 1);
-    if (poke(0x5719b0 + 1, &table, 4) && poke(0x5719b0 + 11, &count, 4) && poke(0x5719b0 + 35, &last, 4)) { s(&o, "limits: entity reference records raised from 3000 to "); n(&o, count); }
+    if (poke(0x5719b0 + 1, &table, 4) && poke(0x5719b0 + 11, &count, 4) && poke(0x5719b0 + 35, &last, 4)) { references_table = table; references_count = count; s(&o, "limits: entity reference records raised from 3000 to "); n(&o, count); }
     else s(&o, "limits: entity reference records NOT fully changed: Windows refused a write");
     SAY(o);
 }
@@ -160,6 +251,7 @@ static void raise_references(void)
  * on what is left (below). */
 static u32 address_space_mb, address_top;
 static u32 stream_set;                                       /* bytes we gave the game; 0 when the limit is not ours */
+static u32 exe_top;                                          /* end of the game's image in memory */
 #define STREAM_USED  0x8E4CB4u
 #define STREAM_LIMIT 0x8A5A80u
 static void raise_streaming(void)
@@ -170,6 +262,10 @@ static void raise_streaming(void)
     if (want > 0 && want < 50) want = 50;
     if (want > 3840) want = 3840;
     u32 mb = want > 0 ? (u32)want : address_space_mb >= 3800 ? 512 : address_space_mb >= 2900 ? 384 : 256;
+    const u8 *q = AT(0x5b8e64);
+    if (q[0] != 0xc7 || q[1] != 0x05 || rd32(0x5b8e64 + 2) != 0x8A5A80 || rd32(0x5b8e64 + 6) != 0x3200000) {
+        say("streaming: memory left alone: the game's own 50 MB is not there (another mod sets it, or this is not 1.0 US); MemoryMB in safixes.ini has no effect", 0); return;
+    }
     if (want > 0 && mb > address_space_mb / 3) {             /* it cannot fit: the game would load until Windows has no room left, and the watch below sleeps while a game loads */
         LINE(w); s(&w, "streaming: "); n(&w, mb); s(&w, " MB asked for, cut to "); n(&w, address_space_mb / 3); s(&w, ": with "); n(&w, address_space_mb);
         s(&w, " MB of address space and each MB costing two to three with Direct3D 9, more cannot fit"); SAY(w);
@@ -177,10 +273,6 @@ static void raise_streaming(void)
     } else if (want > 0 && mb > address_space_mb / 6) {
         LINE(w); s(&w, "streaming: WARNING: "); n(&w, mb); s(&w, " MB asked for with "); n(&w, address_space_mb);
         s(&w, " MB of address space. Each MB costs two to three with Direct3D 9, so the game can run out of room before it gets there"); SAY(w);
-    }
-    const u8 *q = AT(0x5b8e64);
-    if (q[0] != 0xc7 || q[1] != 0x05 || rd32(0x5b8e64 + 2) != 0x8A5A80 || rd32(0x5b8e64 + 6) != 0x3200000) {
-        say("streaming: memory left alone: the game's own 50 MB is not there (another mod changed it, or this is not 1.0 US)", 0); return;
     }
     /* Seven places compare the bytes in use with a target as signed numbers ("cmp eax, reg / jl" after reading
      * 0x8E4CB4), which goes wrong from 2048 MiB on: a target of 2 GiB or more counts as negative, so the clean-up
@@ -249,12 +341,30 @@ static void radio_menu_guard(void)
 #define HUD_CALL 0x53E4FFu                                   /* the call to CHud::Draw in the 2D pass */
 #define HUD_DRAW 0x58FAE0u
 static void (__cdecl *hud_draw_before)(void);
+static int traffic_told, traffic_bad;
 static void traffic_tick(void)
 {
-    static short orig[212]; static u8 have[212]; static u32 last_ms; static int told;
+    static short orig[212]; static u8 have[212]; static u32 last_ms;
     u32 now = GetTickCount();
-    if (now - last_ms < 1000) return;
+    if (traffic_bad || now - last_ms < 1000) return;
     last_ms = now;
+    if (!traffic_told) {
+        /* Before the first write: is the model table the game's own? A limit adjuster may have moved it and left this
+         * one stale. Every vehicle model must be an object of one class (same first word, a table inside the exe) in
+         * memory that can be written. Otherwise nothing is touched, now or later. */
+        u32 cls = 0, seen = 0, m[7];
+        for (u32 i = 0; i < 212 && !traffic_bad; i++) {
+            u32 model = rd32(0xA9B0C8 + 4 * (400 + i));
+            if (!model) continue;
+            if (model < 0x10000 || VirtualQuery(AT(model), m, 28) < 28 || m[4] != 0x1000 || !(m[5] & 0xCC) || (m[5] & 0x100)) { traffic_bad = 1; break; }
+            u32 c = rd32(model);
+            if (!cls) cls = c;
+            if (c != cls || c < 0x401000 || c >= exe_top) traffic_bad = 1;
+            seen++;
+        }
+        if (traffic_bad) { say("traffic: variety off: the game's vehicle model table is not as 1.0 US has it (a limit adjuster may have moved it); nothing was touched", 0); return; }
+        if (!seen) return;                                   /* nothing loaded yet: look again next second */
+    }
     u32 pool = rd32(0xB74494);                               /* vehicle pool: { objects, flags, size }, 2584 bytes each, model at +0x22 */
     if (pool < 0x10000) return;
     u32 objects = rd32(pool), flags = rd32(pool + 4), size = rd32(pool + 8);
@@ -274,14 +384,16 @@ static void traffic_tick(void)
         int w = orig[i] * 4 / (1 + 3 * count[i]);            /* none on the road: 4x; one: 1x; two: about half; ... */
         *freq = (short)(w < 1 ? 1 : w);
     }
-    if (!told) { told = 1; say("traffic: variety is running (first pass over the cars on the road done)", 0); }
+    if (!traffic_told) { traffic_told = 1; say("traffic: variety is running (first pass over the cars on the road done)", 0); }
 }
 
 /* ---- streaming memory when the address space runs low --------------------------------------------
  * The limit above is a guess at what fits. Every two seconds this adds up what is still free in the address space.
  * When little is left, or no large piece is, the game's limit is pulled below what it has loaded, so that it throws
  * models and textures out as it loads the next ones; when plenty is free again the limit creeps back up to what was
- * set. It only ever touches a limit this plugin set, and it cannot give back room that something else holds. */
+ * set. It does this for whatever limit is in force, this plugin's or another mod's: with 87% of the address space
+ * gone under another mod's 1535 MB there is nothing else between the game and the wall. It cannot give back room that
+ * something else holds, and it sleeps while the HUD is not drawn (loading screens, menus). */
 static int guard_free_mb = 400, guard_block_mb = 64;
 static void address_space_free(u32 *free_mb, u32 *largest_mb)
 {
@@ -295,12 +407,13 @@ static void address_space_free(u32 *free_mb, u32 *largest_mb)
 }
 static void streaming_guard(void)
 {
-    static u32 last_ms, told;
+    static u32 last_ms, told, ours, ceiling;                 /* ours: the last limit this watch wrote; ceiling: the limit as set by whoever owns it */
     u32 now = GetTickCount(), free_mb, largest_mb, limit, used;
-    if (!stream_set || now - last_ms < 2000) return;
+    if (now - last_ms < 2000) return;
     last_ms = now;
     memcpy(&limit, AT(STREAM_LIMIT), 4); memcpy(&used, AT(STREAM_USED), 4);
-    if (limit > stream_set) { stream_set = 0; say("streaming: something else raised the limit; the low-space watch has stopped", 0); return; }
+    if (!limit) return;
+    if (limit != ours) ceiling = limit;                      /* set by the game's start, by us there, or by another mod since we last looked */
     address_space_free(&free_mb, &largest_mb);
     u32 to = limit;
     if (free_mb < (u32)guard_free_mb || largest_mb < (u32)guard_block_mb) {
@@ -308,11 +421,12 @@ static void streaming_guard(void)
         to = base - base / 8;
         if (to < (96u << 20)) to = 96u << 20;
         if (to > limit) to = limit;
-    } else if (limit < stream_set && free_mb > (u32)guard_free_mb * 2 && largest_mb > (u32)guard_block_mb * 2) {
-        to = limit + (16u << 20) > stream_set ? stream_set : limit + (16u << 20);
+    } else if (limit < ceiling && free_mb > (u32)guard_free_mb * 2 && largest_mb > (u32)guard_block_mb * 2) {
+        to = limit + (16u << 20) > ceiling ? ceiling : limit + (16u << 20);
     }
     if (to == limit) return;
     memcpy(AT(STREAM_LIMIT), &to, 4);
+    ours = to;
     if (to < limit && told < 40) {
         told++;
         LINE(o); s(&o, "streaming: address space low ("); n(&o, free_mb); s(&o, " MB free, largest piece "); n(&o, largest_mb);
@@ -322,17 +436,71 @@ static void streaming_guard(void)
     }
 }
 
+/* ---- what is in force --------------------------------------------------------------------------
+ * Written once, when the game first draws its HUD: the sizes the game really made its pools with and its streaming
+ * limit. Where another mod changed a number after this plugin did, this is where it shows. */
+static void report_in_force(void)
+{
+    static const struct { u32 at; const char *name; } pools[] = {
+        { 0xB74490, "peds" }, { 0xB74494, "vehicles" }, { 0xB74498, "buildings" }, { 0xB7449C, "objects" }, { 0xB744A0, "dummies" }, { 0xB744A4, "collision models" },
+        { 0xB744A8, "tasks" }, { 0xB744AC, "events" }, { 0xB7448C, "entry info" }, { 0xB74484, "links" }, { 0xB74488, "double links" } };
+    {
+        int any = 0;
+        LINE(o); s(&o, "in force: pools:");
+        for (u32 i = 0; i < sizeof pools / sizeof pools[0]; i++) {
+            u32 p = rd32(pools[i].at);
+            if (p < 0x10000) continue;
+            s(&o, any++ ? ", " : " "); s(&o, pools[i].name); s(&o, " "); n(&o, rd32(p + 8));
+        }
+        SAY(o);
+    }
+    {
+        u32 limit = rd32(STREAM_LIMIT);
+        LINE(o); s(&o, "in force: streaming memory "); n(&o, limit >> 20); s(&o, " MB");
+        s(&o, stream_set && limit == stream_set ? " (ours)" : stream_set ? " (changed by another mod after this plugin set it)" : " (not set by this plugin)");
+        SAY(o);
+    }
+    {   /* how many object types each kind has defined, against the room for it */
+        static const struct { u32 count_at, own; const char *what; } fixed[] = { { 0xAAE950, 14000, "plain objects" }, { 0xB1F650, 212, "vehicles" }, { 0xB478F8, 278, "peds" } };
+        LINE(o); s(&o, "in force: model stores:");
+        for (u32 i = 0; i < sizeof fixed / sizeof fixed[0]; i++) { s(&o, i ? ", " : " "); s(&o, fixed[i].what); s(&o, " "); n(&o, rd32(fixed[i].count_at)); s(&o, "/"); n(&o, fixed[i].own); }
+        for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) {
+            const struct store *st = &stores[i];
+            s(&o, ", "); s(&o, st->what); s(&o, " "); n(&o, rd32(rd32(st->fn + 1)) + st->extra_n); s(&o, "/"); n(&o, st->own + (st->on ? st->extra_cap : 0));
+        }
+        SAY(o);
+    }
+    if (references_table) {
+        /* The routine was pointed at our table. If its three numbers no longer agree, another mod changed some of them afterwards. */
+        u32 table = rd32(0x5719b0 + 1), count = rd32(0x5719b0 + 11), last = rd32(0x5719b0 + 35);
+        LINE(o);
+        if (table == references_table && count == references_count && last == table + 8 * (count - 1)) { s(&o, "in force: entity reference records "); n(&o, count); s(&o, " (ours)"); }
+        else if (table == references_table || last == references_table + 8 * (references_count - 1)) {
+            s(&o, "in force: WARNING: another mod changed the entity reference routine after this plugin (records "); n(&o, count);
+            s(&o, ") but it still uses this plugin's table. That mix can crash the game: set EntityReferences = 0 in safixes.ini");
+        } else { s(&o, "in force: entity reference records "); n(&o, count); s(&o, " (another mod's; this plugin's table is unused)"); }
+        SAY(o);
+    }
+}
+
 static int traffic_on, guard_on;
-static void __cdecl hud_hook(void) { hud_draw_before(); if (traffic_on) traffic_tick(); if (guard_on) streaming_guard(); }
+static void __cdecl hud_hook(void)
+{
+    static int reported;
+    hud_draw_before();
+    if (!reported) { reported = 1; report_in_force(); }
+    if (traffic_on) traffic_tick();
+    if (guard_on) streaming_guard();
+}
 static void take_hud_call(u32 exe, u32 exe_end)
 {
     traffic_on = setting("traffic", "Variety", 1) != 0;
     guard_free_mb = setting("streaming", "LowSpaceFreeMB", 400);
     if (guard_free_mb > 0 && guard_free_mb < 100) guard_free_mb = 100;
     if (guard_free_mb > 2000) guard_free_mb = 2000;
-    guard_on = stream_set && guard_free_mb > 0;
+    guard_on = guard_free_mb > 0;
     if (!traffic_on) say("traffic: variety off (safixes.ini)", 0);
-    if (stream_set && !guard_on) say("streaming: low-space watch off (safixes.ini)", 0);
+    if (!guard_on) say("streaming: low-space watch off (safixes.ini)", 0);
     if (!traffic_on && !guard_on) return;
     /* The call must be there, going to CHud::Draw or to another plugin that took it first (which is then called in turn). */
     u32 target = HUD_CALL + 5 + rd32(HUD_CALL + 1);
@@ -350,10 +518,75 @@ static void take_hud_call(u32 exe, u32 exe_end)
     if (why) traffic_on = guard_on = 0;
 }
 
+/* ---- crash recorder ----------------------------------------------------------------------------
+ * Windows tells this handler about every fault in the process before anyone else gets it. For the kinds that end a
+ * game (a bad read or write, a bad instruction, a division by zero, a stack that ran out) it writes to safixes.log
+ * what Windows' Event Viewer would have said, and more: where, in which module, what was touched, the registers and
+ * the trail of calls on the stack. Then it passes the fault on untouched, so the game, a crash reporter or Windows
+ * deals with it exactly as before. A mod that tests memory by faulting on purpose and carrying on shows up here too:
+ * such a record is followed by more log lines or by more play. Twelve records at most. */
+static void hex(struct out *o, u32 v) { static const char d[] = "0123456789abcdef"; s(o, "0x"); for (int i = 28; i >= 0 && o->p < o->end; i -= 4) *o->p++ = d[(v >> i) & 15]; *o->p = 0; }
+static int where(struct out *o, u32 addr)                    /* "module+0xoffset", or the bare address; 1 when it is code in a module */
+{
+    static char path[300];
+    u32 m[7];
+    if (VirtualQuery(AT(addr), m, 28) < 28 || m[4] != 0x1000 || m[6] != 0x1000000 || !m[1]) { hex(o, addr); return 0; }
+    u32 len = GetModuleFileNameA(m[1], path, sizeof path - 1), from = 0;
+    if (!len || len >= sizeof path) { hex(o, addr); return 0; }
+    for (u32 i = 0; i < len; i++) if (path[i] == '\\' || path[i] == '/') from = i + 1;
+    s(o, path + from); s(o, "+"); hex(o, addr - m[1]);
+    return (m[5] & 0xF0) != 0;                               /* one of the execute protections */
+}
+static int crash_seen;
+static int __stdcall on_fault(u32 **info)
+{
+    const u32 *rec = info[0], *ctx = info[1];
+    u32 code = rec[0];
+    const char *kind = code == 0xC0000005u ? "bad memory access" : code == 0xC00000FDu ? "stack ran out" : code == 0xC000001Du ? "bad instruction" :
+                       code == 0xC0000094u ? "division by zero" : code == 0xC0000096u ? "instruction not allowed" : code == 0xC0000006u ? "a file's page could not be read" :
+                       code == 0xC0000409u ? "stack check failed" : code == 0xC0000374u ? "heap damaged" : 0;
+    if (!kind || crash_seen >= 12) return 0;                 /* 0: keep looking for a handler, as if this one were not here */
+    crash_seen++;
+    {   LINE(o); s(&o, "CRASH: "); s(&o, kind); s(&o, " ("); hex(&o, code); s(&o, ") at "); where(&o, rec[3]);
+        if (code == 0xC0000005u && rec[4] >= 2) { s(&o, rec[5] == 1 ? ", writing " : rec[5] == 8 ? ", running " : ", reading "); hex(&o, rec[6]); }
+        s(&o, ", thread "); n(&o, GetCurrentThreadId()); SAY(o); }
+    if (code == 0xC00000FDu || !ctx) return 0;               /* with the stack gone, say no more */
+    const u8 *c = (const u8 *)ctx;
+#define REG(off) (*(const u32 *)(c + (off)))
+    {   LINE(o); s(&o, "CRASH: eax "); hex(&o, REG(0xB0)); s(&o, " ebx "); hex(&o, REG(0xA4)); s(&o, " ecx "); hex(&o, REG(0xAC)); s(&o, " edx "); hex(&o, REG(0xA8));
+        s(&o, " esi "); hex(&o, REG(0xA0)); s(&o, " edi "); hex(&o, REG(0x9C)); s(&o, " ebp "); hex(&o, REG(0xB4)); s(&o, " esp "); hex(&o, REG(0xC4)); SAY(o); }
+    {   /* the trail: every word on the stack that points into a module's code, nearest first. Some are stale leftovers, most are the callers. */
+        u32 sp = REG(0xC4) & ~3u, m[7], found = 0;
+        if (VirtualQuery(AT(sp), m, 28) >= 28 && m[4] == 0x1000 && !(m[5] & 0x101)) {
+            u32 end = m[0] + m[3]; if (end - sp > 4096 * 4) end = sp + 4096 * 4;
+            LINE(o); s(&o, "CRASH: called from");
+            for (u32 at = sp; at + 4 <= end && found < 14 && o.p + 48 < o.end; at += 4) {
+                u32 v = rd32(at), q[7];
+                if (v < 0x10000 || VirtualQuery(AT(v), q, 28) < 28 || q[4] != 0x1000 || q[6] != 0x1000000 || !(q[5] & 0xF0)) continue;
+                s(&o, found++ ? ", " : " "); where(&o, v);
+            }
+            if (found) SAY(o);
+        }
+    }
+#undef REG
+    say("CRASH: passed on unchanged. If nothing follows, that was the end; lines after this mean something caught it and the game went on.", 0);
+    return 0;
+}
+static void record_crashes(void)
+{
+    if (!setting("log", "Crashes", 1)) { say("crash recorder off (safixes.ini)", 0); return; }
+    /* looked up by name, so that a system without it still loads the plugin */
+    u32 (__stdcall *add)(u32, void *) = (u32 (__stdcall *)(u32, void *))(uptr)GetProcAddress(GetModuleHandleA("kernel32.dll"), "AddVectoredExceptionHandler");
+    if (add && add(1, (void *)on_fault)) say("crash recorder on (a fault is written here, then passed on unchanged)", 0);
+    else say("crash recorder off: this system does not offer it", 0);
+}
+
 /* ---- start ------------------------------------------------------------------------------------ */
 int __stdcall DllMain(u32 self, u32 reason, void *reserved)
 {
-    (void)reserved;
+    /* 0: the plugin is being unloaded. With "reserved" set that is the process ending through ExitProcess: the game closing, or a mod or crash
+     * reporter ending it. A process that is killed outright, or dies in a crash nobody caught, never gets here. */
+    if (reason == 0 && reserved && dir_len) say(crash_seen ? "the process is ending through ExitProcess, after the fault above" : "the process is ending through ExitProcess (the game closed, or something ended it on purpose)", 0);
     if (reason != 1) return 1;
     u32 len = GetModuleFileNameA(self, dir, 520);
     if (len && len < 520) {
@@ -361,13 +594,14 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 5: crash recorder, model stores)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
         say("this is not San Andreas 1.0 (wrong place or size in memory); nothing was changed", 0); return 1;
     }
     u32 pe = exe + rd32(exe + 0x3c), exe_end = exe + rd32(pe + 0x50);
+    exe_top = exe_end;
     if (GetProcAddress(GetModuleHandleA("kernel32.dll"), "sa_loader_memstats")) {
         say("this is gta_sa-linux, which does all of this itself; nothing was changed. The plugin is for Windows.", 0); return 1;
     }
@@ -381,7 +615,9 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (address_space_mb < 2100) s(&o, flag ? " (Windows still gives 2 GB: a 32-bit Windows needs its own switch for more)" : " (run set-laa.bat to give the game 4 GB)");
         SAY(o);
     }
+    record_crashes();
     raise_limits();
+    widen_stores(exe_end);
     raise_references();
     raise_streaming();
     radio_menu_guard();
