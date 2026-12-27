@@ -3,6 +3,7 @@
  * library; the work is in translating pointers, 32-bit argument lists and the
  * few structures whose layout differs. */
 #define _GNU_SOURCE
+#include <pthread.h>
 #include "loader.h"
 #include <ctype.h>
 #include <errno.h>
@@ -324,7 +325,9 @@ static char *format_guest(const char *fmt, uint32_t va, int wide_default, size_t
 /* ---- streams ---------------------------------------------------------------
  * A guest FILE* is a small block in low memory holding the host FILE*. */
 static FILE *host_file(uint32_t g) { FILE *f; if (!g) return NULL; memcpy(&f, P(g), sizeof f); return f; }
-static uint32_t wrap_file(FILE *f) { if (!f) return 0; void *g = lalloc(16, 1); memcpy(g, &f, sizeof f); return G(g); }
+/* The block is as large as the older runtime's own record: 32 bytes of FILE and, after it, the lock that MinGW's
+ * stdio enters itself for any stream that is not one of the three standard ones (zeroes are an unowned lock). */
+static uint32_t wrap_file(FILE *f) { if (!f) return 0; void *g = lalloc(64, 1); memcpy(g, &f, sizeof f); return G(g); }
 SFN(c_iob)
 {
     static uint32_t std[3];
@@ -553,6 +556,93 @@ SFN(c_p_zero_int) { (void)a; build_args(); return G(g_zero); }
 SFN(c__exit) { _exit((int)a[0]); }
 SFN(c_minus1) { (void)a; return 0xffffffffu; }
 
+/* ---- the older C runtime, msvcrt.dll, that MinGW-built plugins link to ------------------------------------------
+ * Its functions carry the same names as the newer runtime's and share the table below. These are the ones only
+ * the older one has: plain printf-family functions (the newer one routes them through __stdio_common_*), a table of
+ * the three standard streams, and setjmp/longjmp. */
+SFN(c_fprintf) { FILE *f = host_file(a[0]); size_t n; char *s = format_guest(P(a[1]), G(a + 2), 0, &n); if (f) fwrite(s, 1, n, f); free(s); return (uint32_t)n; }
+SFN(c_printf) { size_t n; char *s = format_guest(P(a[0]), G(a + 1), 0, &n); fwrite(s, 1, n, stderr); free(s); return (uint32_t)n; }
+SFN(c_old_vfprintf) { FILE *f = host_file(a[0]); size_t n; char *s = format_guest(P(a[1]), a[2], 0, &n); if (f) fwrite(s, 1, n, f); free(s); return (uint32_t)n; }
+SFN(c_old_vsnprintf)                       /* _vsnprintf: -1 when it does not fit, and then no terminating zero */
+{
+    size_t n; char *s = format_guest(P(a[2]), a[3], 0, &n); uint32_t r = (uint32_t)n;
+    if (a[0]) { size_t copy = n < a[1] ? n : a[1]; memcpy(P(a[0]), s, copy); if (n < a[1]) ((char *)P(a[0]))[n] = 0; else r = (uint32_t)-1; }
+    free(s);
+    return r;
+}
+SFN(c_fseek) { FILE *f = host_file(a[0]); return f ? (uint32_t)fseek(f, (long)(int32_t)a[1], (int)a[2]) : (uint32_t)-1; }
+SFN(c_ftell) { FILE *f = host_file(a[0]); return f ? (uint32_t)ftell(f) : (uint32_t)-1; }
+SFN(c_ldexp) { return_double(ldexp(dbl(a), (int)a[2])); return 0; }
+SFN(c_log10) { return_double(log10(dbl(a))); return 0; }
+SFN(c_wcscpy) { const uint16_t *src = P(a[1]); memcpy(P(a[0]), src, 2 * (wlen(src) + 1)); return a[0]; }
+SFN(c_wcsspn)
+{
+    const uint16_t *str = P(a[0]), *set = P(a[1]); uint32_t n = 0;
+    for (; str[n]; n++) { const uint16_t *c = set; while (*c && *c != str[n]) c++; if (!*c) break; }
+    return n;
+}
+SFN(c_wcstol) { char *s = narrow_dup(P(a[0])), *e; long long v = strtoll(s, &e, (int)a[2]); wend_out(a[1], a[0], s, e); free(s); return (uint32_t)(v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : (int32_t)v); }
+static pthread_mutex_t crt_locks[64]; static pthread_once_t crt_locks_once = PTHREAD_ONCE_INIT;
+static void crt_locks_init(void)
+{
+    pthread_mutexattr_t at; pthread_mutexattr_init(&at); pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
+    for (int i = 0; i < 64; i++) pthread_mutex_init(&crt_locks[i], &at);
+}
+SFN(c_lock) { pthread_once(&crt_locks_once, crt_locks_init); pthread_mutex_lock(&crt_locks[a[0] & 63]); return 0; }
+SFN(c_unlock) { pthread_once(&crt_locks_once, crt_locks_init); pthread_mutex_unlock(&crt_locks[a[0] & 63]); return 0; }
+SFN(c_amsg_exit) { LOG("a plugin's C runtime start-up failed (message %u)", a[0]); uint32_t code = 255; return k_ExitProcess(&code); }
+uint64_t k_ExitThread(uint32_t *a);
+SFN(c_endthreadex) { uint32_t code = a[0]; return k_ExitThread(&code); }
+
+/* Things a plugin imports from the runtime that are not functions the loader can stand in for with a call: two
+ * variables, and setjmp/longjmp, which have to run as the plugin's own machine code because they save and restore
+ * its registers. The buffer holds ebp, ebx, edi, esi, the stack pointer after the return, the return address and
+ * the head of the exception handler chain. */
+static const char *const crt_symbols[] = { "_iob", "__mb_cur_max", "_setjmp3", "_setjmp", "longjmp" };
+int ucrt_symbol_known(const char *name)
+{
+    for (size_t i = 0; i < sizeof crt_symbols / sizeof crt_symbols[0]; i++) if (!strcmp(name, crt_symbols[i])) return 1;
+    return 0;
+}
+uint32_t ucrt_symbol(const char *name)
+{
+    static const uint8_t setjmp_code[] = {
+        0x8b,0x54,0x24,0x04,            /* mov edx, [esp+4]      the buffer */
+        0x89,0x2a, 0x89,0x5a,0x04, 0x89,0x7a,0x08, 0x89,0x72,0x0c,      /* ebp, ebx, edi, esi */
+        0x8d,0x4c,0x24,0x04, 0x89,0x4a,0x10,                            /* the stack pointer once this has returned */
+        0x8b,0x0c,0x24, 0x89,0x4a,0x14,                                 /* where it returns to */
+        0x64,0x8b,0x0d,0,0,0,0, 0x89,0x4a,0x18,                         /* fs:[0] */
+        0x31,0xc0, 0xc3 };                                              /* return 0 */
+    static const uint8_t longjmp_code[] = {
+        0x8b,0x54,0x24,0x04, 0x8b,0x44,0x24,0x08,                       /* the buffer, the value */
+        0x85,0xc0, 0x75,0x01, 0x40,                                     /* a value of 0 becomes 1 */
+        0x8b,0x4a,0x18, 0x64,0x89,0x0d,0,0,0,0,                         /* fs:[0] */
+        0x8b,0x2a, 0x8b,0x5a,0x04, 0x8b,0x7a,0x08, 0x8b,0x72,0x0c,      /* ebp, ebx, edi, esi */
+        0x8b,0x62,0x10, 0xff,0x62,0x14 };                               /* the stack pointer, and jump back */
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; static uint32_t iob, mb, sj, lj;
+    uint32_t r = 0;
+    pthread_mutex_lock(&lock);
+    if (!strcmp(name, "_iob")) {
+        if (!iob) {                         /* three 32-byte FILE records; the loader keeps its own stream in the first bytes */
+            uint8_t *t = lalloc(3 * 32, 1); FILE *std[3] = { stdin, stderr, stderr };
+            for (int i = 0; i < 3; i++) memcpy(t + 32 * i, &std[i], sizeof std[i]);
+            iob = G(t);
+        }
+        r = iob;
+    } else if (!strcmp(name, "__mb_cur_max")) {
+        if (!mb) { uint32_t *v = lalloc(4, 1); *v = 1; mb = G(v); }
+        r = mb;
+    } else if (!strcmp(name, "_setjmp3") || !strcmp(name, "_setjmp")) {
+        if (!sj) { void *c = lalloc(sizeof setjmp_code, 0); memcpy(c, setjmp_code, sizeof setjmp_code); sj = G(c); }
+        r = sj;
+    } else if (!strcmp(name, "longjmp")) {
+        if (!lj) { void *c = lalloc(sizeof longjmp_code, 0); memcpy(c, longjmp_code, sizeof longjmp_code); lj = G(c); }
+        r = lj;
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
 #define C "ucrt"
 const struct import_def ucrt_defs[] = {
     {C,"malloc",-1,c_malloc}, {C,"free",-1,c_free}, {C,"realloc",-1,c_realloc}, {C,"_msize",-1,c_msize},
@@ -583,6 +673,9 @@ const struct import_def ucrt_defs[] = {
     {C,"cos",-1,c_cos}, {C,"sin",-1,c_sin}, {C,"tan",-1,c_tan}, {C,"tanh",-1,c_tanh}, {C,"exp",-1,c_exp}, {C,"sqrt",-1,c_sqrt},
     {C,"_hypot",-1,c_hypot}, {C,"remainderf",-1,c_remainderf}, {C,"lround",-1,c_lround}, {C,"lroundf",-1,c_lroundf},
     {C,"llround",-1,c_llround}, {C,"__setusermatherr",-1,c_zero},
+    {C,"fprintf",-1,c_fprintf}, {C,"printf",-1,c_printf}, {C,"vfprintf",-1,c_old_vfprintf}, {C,"_vsnprintf",-1,c_old_vsnprintf}, {C,"fseek",-1,c_fseek}, {C,"ftell",-1,c_ftell},
+    {C,"ldexp",-1,c_ldexp}, {C,"log10",-1,c_log10}, {C,"wcscpy",-1,c_wcscpy}, {C,"wcsspn",-1,c_wcsspn}, {C,"wcstol",-1,c_wcstol}, {C,"_lock",-1,c_lock}, {C,"_unlock",-1,c_unlock},
+    {C,"_amsg_exit",-1,c_amsg_exit}, {C,"_endthreadex",-1,c_endthreadex}, {C,"_read",-1,c_minus1},
     {C,"__acrt_iob_func",-1,c_iob}, {C,"fopen",-1,c_fopen}, {C,"_wfopen",-1,c_wfopen}, {C,"fclose",-1,c_fclose}, {C,"fflush",-1,c_fflush},
     {C,"fputc",-1,c_fputc}, {C,"fputwc",-1,c_fputwc}, {C,"fputs",-1,c_fputs}, {C,"fread",-1,c_fread}, {C,"fwrite",-1,c_fwrite},
     {C,"getc",-1,c_getc}, {C,"ungetc",-1,c_ungetc}, {C,"setbuf",-1,c_zero}, {C,"_fseeki64",-1,c_fseeki64}, {C,"_ftelli64",-1,c_ftelli64},

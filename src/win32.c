@@ -424,8 +424,14 @@ FN(k_DeleteCriticalSection) { return 0; }
 FN(k_EnterCriticalSection) {
     uint32_t *cs = P(a[0]), me = teb()[9], expect;
     if (cs[3] == me) { cs[2]++; return 0; }
-    while (expect = 0, !__atomic_compare_exchange_n(&cs[3], &expect, me, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) sched_yield();
+    static int trace = -1; if (trace < 0) trace = getenv("SA_LOCK_TRACE") != NULL;     /* debugging: who holds a lock someone waits long for */
+    unsigned spins = 0;
+    while (expect = 0, !__atomic_compare_exchange_n(&cs[3], &expect, me, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        sched_yield();
+        if (trace && ++spins == 20000000) LOG("lock %#x: thread %u (from %#x) is waiting for thread %u, which took it from %#x", a[0], me, a[-1], cs[3], cs[4]);
+    }
     cs[2] = 1;
+    if (trace) cs[4] = a[-1];
     return 0;
 }
 FN(k_LeaveCriticalSection) { uint32_t *cs = P(a[0]); if (cs[3] == teb()[9] && !--cs[2]) __atomic_store_n(&cs[3], 0, __ATOMIC_SEQ_CST); return 0; }

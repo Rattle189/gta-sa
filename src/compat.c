@@ -375,7 +375,29 @@ SFN(c_ShellExecuteA)                                          /* open a file or 
     LOG("a plugin wanted the desktop to open \"%s\"; that is not done", a[2] ? (char *)P(a[2]) : "");
     return 2;
 }
+/* DuplicateHandle: plugins built with MinGW's thread library use it to turn "the current thread" into a handle they
+ * can keep. A thread's handle is also its id here, so that is the answer; any other handle is handed back as it is. */
+SFN(c_DuplicateHandle)
+{
+    extern uint64_t k_GetCurrentThreadId(uint32_t *);
+    uint32_t h = a[1] == 0xfffffffe ? (uint32_t)k_GetCurrentThreadId(a) : a[1] == 0xffffffff ? 0xffffffff : a[1];
+    if (a[3]) *(uint32_t *)P(a[3]) = h;
+    return 1;
+}
+SFN(c_SetProcessAffinityMask) { (void)a; return 1; }                    /* the Linux scheduler places the threads */
+SFN(c_SetThreadIdealProcessor) { (void)a; return 0; }                   /* the previous ideal processor */
+SFN(c_GetLargePageMinimum) { (void)a; return 0; }                       /* no large pages */
+SFN(c_GetWindowThreadProcessId) { extern uint64_t k_GetCurrentThreadId(uint32_t *); if (a[1]) *(uint32_t *)P(a[1]) = (uint32_t)getpid(); return a[0] ? k_GetCurrentThreadId(a) : 0; }
+SFN(c_reg_not_found) { (void)a; return 2; }                             /* ERROR_FILE_NOT_FOUND: there is no registry */
+uint64_t wo_Open(uint32_t *), wo_Close(uint32_t *), wo_PrepareHeader(uint32_t *), wo_UnprepareHeader(uint32_t *), wo_Write(uint32_t *), wo_Reset(uint32_t *), wo_GetNumDevs(uint32_t *);   /* dsound.c */
 const struct import_def compat_defs[] = {
+    {"WINMM.DLL","waveOutOpen",6,wo_Open}, {"WINMM.DLL","waveOutClose",1,wo_Close}, {"WINMM.DLL","waveOutPrepareHeader",3,wo_PrepareHeader},
+    {"WINMM.DLL","waveOutUnprepareHeader",3,wo_UnprepareHeader}, {"WINMM.DLL","waveOutWrite",3,wo_Write}, {"WINMM.DLL","waveOutReset",1,wo_Reset},
+    {"WINMM.DLL","waveOutGetNumDevs",0,wo_GetNumDevs},
+    {K,"DuplicateHandle",7,c_DuplicateHandle}, {K,"SetProcessAffinityMask",2,c_SetProcessAffinityMask}, {K,"SetThreadIdealProcessor",2,c_SetThreadIdealProcessor},
+    {K,"GetLargePageMinimum",0,c_GetLargePageMinimum}, {"USER32.dll","GetWindowThreadProcessId",2,c_GetWindowThreadProcessId},
+    {"ADVAPI32.dll","OpenProcessToken",3,c_zero}, {"ADVAPI32.dll","LookupPrivilegeValueW",3,c_zero}, {"ADVAPI32.dll","AdjustTokenPrivileges",6,c_zero},
+    {"ADVAPI32.dll","RegOpenKeyExW",5,c_reg_not_found}, {"ADVAPI32.dll","RegQueryValueExW",6,c_reg_not_found},
     {K,"lstrlenW",1,c_lstrlenW}, {K,"lstrcpyW",2,c_lstrcpyW}, {K,"lstrcmpA",2,c_lstrcmpA}, {K,"IsDBCSLeadByte",1,c_IsDBCSLeadByte}, {K,"IsDBCSLeadByteEx",2,c_IsDBCSLeadByte},
     {K,"GetVersion",0,c_GetVersion}, {K,"GetVersionExW",1,c_GetVersionExW}, {K,"VerSetConditionMask",4,c_VerSetConditionMask}, {K,"VerifyVersionInfoW",4,c_VerifyVersionInfoW},
     {K,"IsWow64Process",2,c_IsWow64Process}, {K,"GetNativeSystemInfo",1,c_GetNativeSystemInfo}, {K,"GetCurrentProcessorNumber",0,c_GetCurrentProcessorNumber},

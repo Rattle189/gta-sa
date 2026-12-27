@@ -549,3 +549,148 @@ FN(d_DirectSoundCreate8)
     *(uint32_t *)P(a[1]) = com_new("IDirectSound8", dsound_methods, sizeof dsound_methods / sizeof *dsound_methods, 12, 0);
     return 0;
 }
+
+/* ---- waveOut ----------------------------------------------------------------------------------------------------
+ * The old Windows wave output interface, which sound plugins fall back to when there is no WASAPI or XAudio2. Each
+ * open device is an SDL audio stream of its own beside the game's; buffers the plugin writes are queued on it, and a
+ * thread of the device reports each one as done once the sound card has taken it. SA_WAVE_TRACE=1 logs what flows. */
+#define WOM_OPEN 0x3bb
+#define WOM_CLOSE 0x3bc
+#define WOM_DONE 0x3bd
+#define WHDR_DONE 1u
+#define WHDR_PREPARED 2u
+#define WHDR_INQUEUE 0x10u
+#define WO_MAX 8
+#define WO_QUEUE 256
+uint64_t k_SetEvent(uint32_t *a);
+static struct waveout {
+    int used, closing, frame_bytes; uint32_t handle, cb_kind, cb, inst;
+    SDL_AudioStream *st;
+    uint32_t q[WO_QUEUE]; uint64_t q_end[WO_QUEUE]; int q_head, q_n;        /* headers still playing, and where each ends */
+    uint64_t submitted;                                                    /* bytes written so far */
+    pthread_t thread; int thread_done;
+    uint64_t trace_bytes; float trace_peak; uint32_t trace_at;
+} wo[WO_MAX];
+static pthread_mutex_t wo_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct waveout *wo_find(uint32_t h) { for (int i = 0; i < WO_MAX; i++) if (wo[i].used && wo[i].handle == h) return &wo[i]; return NULL; }
+static void wo_notify(struct waveout *w, uint32_t msg, uint32_t hdr)       /* on a thread that can run the plugin's code; lock not held */
+{
+    if (w->cb_kind == 0x30000 && w->cb) guest_call(w->cb, 5, w->handle, msg, w->inst, hdr, 0);
+    else if (w->cb_kind == 0x50000 && w->cb && msg == WOM_DONE) { uint32_t h = w->cb; k_SetEvent(&h); }
+}
+/* Take the headers the device has finished with off the queue (all of them when flushing). Returns how many. */
+static int wo_collect(struct waveout *w, int all, uint32_t *done, int max)
+{
+    int n = 0, queued = w->st ? SDL_GetAudioStreamQueued(w->st) : 0;
+    uint64_t played = w->submitted - (uint64_t)(queued > 0 ? queued : 0);
+    while (w->q_n && n < max && (all || w->q_end[w->q_head] <= played)) {
+        uint32_t hdr = w->q[w->q_head]; uint32_t *h = P(hdr);
+        h[4] = (h[4] & ~WHDR_INQUEUE) | WHDR_DONE;
+        done[n++] = hdr; w->q_head = (w->q_head + 1) % WO_QUEUE; w->q_n--;
+    }
+    return n;
+}
+static void wo_thread_body(void *arg)
+{
+    struct waveout *w = arg; uint32_t done[32];
+    for (;;) {
+        pthread_mutex_lock(&wo_lock);
+        int closing = w->closing, n = closing ? 0 : wo_collect(w, 0, done, 32);
+        pthread_mutex_unlock(&wo_lock);
+        if (closing) break;
+        for (int i = 0; i < n; i++) wo_notify(w, WOM_DONE, done[i]);
+        if (!n) SDL_Delay(2);
+    }
+    w->thread_done = 1;
+}
+static void *wo_thread(void *arg) { guest_thread_run(wo_thread_body, arg, 0); return NULL; }
+FN(wo_Open)
+{
+    const uint8_t *f = P(a[2]); uint16_t tag, ch, bits; uint32_t rate;
+    if (!a[2]) return 11;                                                  /* MMSYSERR_INVALPARAM */
+    memcpy(&tag, f, 2); memcpy(&ch, f + 2, 2); memcpy(&rate, f + 4, 4); memcpy(&bits, f + 14, 2);
+    if (tag == 0xfffe) memcpy(&tag, f + 24, 2);                            /* WAVE_FORMAT_EXTENSIBLE: the real kind starts the sub-format */
+    SDL_AudioFormat fmt = tag == 3 && bits == 32 ? SDL_AUDIO_F32 : tag == 1 && bits == 16 ? SDL_AUDIO_S16 : tag == 1 && bits == 8 ? SDL_AUDIO_U8 :
+                          tag == 1 && bits == 32 ? SDL_AUDIO_S32 : SDL_AUDIO_UNKNOWN;
+    if (fmt == SDL_AUDIO_UNKNOWN || !ch || ch > 8 || rate < 4000 || rate > 384000) return 32;      /* WAVERR_BADFORMAT */
+    if (a[5] & 1) return 0;                                                /* WAVE_FORMAT_QUERY */
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) return 2;               /* MMSYSERR_BADDEVICEID */
+    pthread_mutex_lock(&wo_lock);
+    struct waveout *w = NULL;
+    for (int i = 0; i < WO_MAX && !w; i++) if (!wo[i].used) w = &wo[i];
+    if (!w) { pthread_mutex_unlock(&wo_lock); return 4; }                  /* MMSYSERR_ALLOCATED */
+    memset(w, 0, sizeof *w);
+    SDL_AudioSpec spec = { fmt, ch, (int)rate };
+    w->st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (!w->st) { pthread_mutex_unlock(&wo_lock); LOG("waveOut: no audio stream (%s)", SDL_GetError()); return 2; }
+    SDL_ResumeAudioStreamDevice(w->st);
+    w->used = 1; w->frame_bytes = ch * bits / 8; w->cb_kind = a[5] & 0x70000; w->cb = a[3]; w->inst = a[4];
+    w->handle = G(lalloc(8, 1));
+    pthread_attr_t at; pthread_attr_init(&at);
+    if (pthread_create(&w->thread, &at, wo_thread, w)) { SDL_DestroyAudioStream(w->st); w->used = 0; pthread_mutex_unlock(&wo_lock); return 7; }
+    pthread_mutex_unlock(&wo_lock);
+    if (a[0]) *(uint32_t *)P(a[0]) = w->handle;
+    LOG("waveOut: a plugin opened a sound output of its own, %u Hz, %u channels, %u-bit%s", rate, ch, bits, tag == 3 ? " float" : "");
+    wo_notify(w, WOM_OPEN, 0);
+    return 0;
+}
+FN(wo_PrepareHeader) { if (!wo_find(a[0])) return 5; uint32_t *h = P(a[1]); h[4] = (h[4] | WHDR_PREPARED) & ~(WHDR_DONE | WHDR_INQUEUE); return 0; }
+FN(wo_UnprepareHeader) { if (!wo_find(a[0])) return 5; uint32_t *h = P(a[1]); if (h[4] & WHDR_INQUEUE) return 33; h[4] &= ~WHDR_PREPARED; return 0; }
+FN(wo_Write)
+{
+    uint32_t *h = P(a[1]);
+    pthread_mutex_lock(&wo_lock);
+    struct waveout *w = wo_find(a[0]);
+    if (!w || w->closing) { pthread_mutex_unlock(&wo_lock); return 5; }   /* MMSYSERR_INVALHANDLE */
+    if (!(h[4] & WHDR_PREPARED)) { pthread_mutex_unlock(&wo_lock); return 34; }                     /* WAVERR_UNPREPARED */
+    if ((h[4] & WHDR_INQUEUE) || w->q_n == WO_QUEUE) { pthread_mutex_unlock(&wo_lock); return 33; } /* WAVERR_STILLPLAYING */
+    uint32_t len = h[1] - h[1] % (uint32_t)w->frame_bytes;
+    if (len) SDL_PutAudioStreamData(w->st, P(h[0]), (int)len);
+    w->submitted += len;
+    h[4] = (h[4] & ~WHDR_DONE) | WHDR_INQUEUE;
+    int slot = (w->q_head + w->q_n++) % WO_QUEUE; w->q[slot] = a[1]; w->q_end[slot] = w->submitted;
+    static int trace = -1; if (trace < 0) trace = getenv("SA_WAVE_TRACE") != NULL;
+    if (trace) {
+        SDL_AudioSpec src; SDL_GetAudioStreamFormat(w->st, &src, NULL);
+        const uint8_t *d = P(h[0]); float peak = w->trace_peak;
+        if (src.format == SDL_AUDIO_F32) for (uint32_t i = 0; i + 4 <= len; i += 4) { float v; memcpy(&v, d + i, 4); v = fabsf(v); if (v > peak) peak = v; }
+        else if (src.format == SDL_AUDIO_S16) for (uint32_t i = 0; i + 2 <= len; i += 2) { int16_t v; memcpy(&v, d + i, 2); float fv = fabsf(v / 32768.0f); if (fv > peak) peak = fv; }
+        w->trace_peak = peak; w->trace_bytes += len;
+        uint32_t now = (uint32_t)SDL_GetTicks();
+        if (now - w->trace_at >= 5000) {
+            LOG("waveOut: %.1f s of sound written in the last %.1f s, loudest sample %.4f of full scale", w->trace_bytes / (double)(w->frame_bytes * src.freq),
+                (now - w->trace_at) / 1000.0, w->trace_peak);
+            w->trace_at = now; w->trace_bytes = 0; w->trace_peak = 0;
+        }
+    }
+    pthread_mutex_unlock(&wo_lock);
+    return 0;
+}
+FN(wo_Reset)
+{
+    uint32_t done[WO_QUEUE]; int n;
+    pthread_mutex_lock(&wo_lock);
+    struct waveout *w = wo_find(a[0]);
+    if (!w) { pthread_mutex_unlock(&wo_lock); return 5; }
+    SDL_ClearAudioStream(w->st);
+    n = wo_collect(w, 1, done, WO_QUEUE);
+    pthread_mutex_unlock(&wo_lock);
+    for (int i = 0; i < n; i++) wo_notify(w, WOM_DONE, done[i]);
+    return 0;
+}
+FN(wo_Close)
+{
+    pthread_mutex_lock(&wo_lock);
+    struct waveout *w = wo_find(a[0]);
+    if (!w) { pthread_mutex_unlock(&wo_lock); return 5; }
+    if (w->q_n) { pthread_mutex_unlock(&wo_lock); return 33; }
+    w->closing = 1;
+    pthread_mutex_unlock(&wo_lock);
+    pthread_join(w->thread, NULL);
+    wo_notify(w, WOM_CLOSE, 0);
+    pthread_mutex_lock(&wo_lock);
+    SDL_DestroyAudioStream(w->st); w->st = NULL; w->used = 0;
+    pthread_mutex_unlock(&wo_lock);
+    return 0;
+}
+FN(wo_GetNumDevs) { (void)a; return 1; }

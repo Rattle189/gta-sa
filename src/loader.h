@@ -52,6 +52,8 @@ void low_set_limit(uint32_t limit);
 uint32_t low_get_limit(void);
 void low_stats(uint64_t *mapped, uint64_t *live);
 void *lalloc(size_t size, int zero);
+uint32_t ucrt_symbol(const char *name);     /* msvcrt.dll's variables and setjmp/longjmp: a guest address, or 0 */
+int ucrt_symbol_known(const char *name);
 void *lrealloc(void *p, size_t size, int zero);
 void lfree(void *p);
 size_t lsize(void *p);

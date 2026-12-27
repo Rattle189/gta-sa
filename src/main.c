@@ -130,7 +130,7 @@ static const struct { const struct import_def *defs; const int *count; } def_tab
     { import_defs, &import_def_count }, { extra_defs, &extra_def_count }, { bass_defs, &bass_def_count },
     { ucrt_defs, &ucrt_def_count }, { net_defs, &net_def_count }, { steam_defs, &steam_def_count }, { curl_defs, &curl_def_count },
 };
-static const char *def_dll(const char *dll) { return !strncasecmp(dll, "api-ms-win-crt-", 15) || !strcasecmp(dll, "ucrtbase.dll") ? "ucrt" : dll; }
+static const char *def_dll(const char *dll) { return !strncasecmp(dll, "api-ms-win-crt-", 15) || !strcasecmp(dll, "ucrtbase.dll") || !strcasecmp(dll, "msvcrt.dll") ? "ucrt" : dll; }
 static const struct import_def *find_def(const char *dll, const char *name)
 {
     for (size_t t = 0; t < sizeof def_tables / sizeof def_tables[0]; t++)
@@ -143,6 +143,7 @@ static const struct import_def *find_def(const char *dll, const char *name)
 
 int import_available(const char *dll, const char *name)
 {
+    if (!strcasecmp(dll, "msvcrt.dll") && ucrt_symbol_known(name)) return 1;
     const struct import_def *d = find_def(dll, name);
     return !d ? -1 : d->fn != NULL;
 }

@@ -154,6 +154,7 @@ static uint32_t resolve(const char *dll, const char *name, struct module *for_wh
 {
     struct module *m = find_module(dll);
     uint32_t r;
+    if (!m && !strcasecmp(dll, "msvcrt.dll") && (r = ucrt_symbol(name))) return r;      /* variables, setjmp and longjmp */
     /* Microsoft's Direct3D helper library, d3dx9_NN.dll: the loader has a few of its functions. For any other one a
      * real library is used when there is one: beside the mod or the game, or the free build that Wine installs. */
     if (!m && !strncasecmp(dll, "d3dx9_", 6) && import_available(dll, name) != 1) {
