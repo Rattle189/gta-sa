@@ -11,3 +11,5 @@
 /tools/memhud/build/
 /tools/memhud/memhud.asi
 .testdata/
+/tools/winpack/build/
+/tools/winpack/safixes.asi
