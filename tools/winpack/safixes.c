@@ -135,6 +135,38 @@ static void drawn_tick(void)                                 /* says once when t
     told = 1;
     LINE(o); s(&o, "limits: models drawn at once: "); n(&o, count); s(&o, " in use, the game's own 1000 would be full. Without the raise, map pieces would vanish and return here"); SAY(o);
 }
+/* What is in view this frame: two arrays of 1000, entities at 0xB75898 and their distant stand-ins (LODs) at 0xB748F8, with nothing to stop
+ * entry 1001. Past the entities lie the two counts, so a dense map pack writes an entity's address over a count and the next write goes
+ * anywhere (seen: 0x5534f2). Every use is "[index*4 + array]": three for the LODs, four for the entities. Both move to larger memory. */
+static u32 visible_room;
+static void raise_visible(void)
+{
+    static const u32 lods[] = { 0x5534f5, 0x553923, 0x553cb3 }, ents[] = { 0x553529, 0x553944, 0x553a53, 0x553b03 };
+    LINE(o);
+    visible_room = 0;
+    int want = setting("limits", "VisibleAtOnce", 10000);
+    if (want > 0 && (want <= 1000 || want > 100000)) want = 10000;
+    if (want <= 0) { say("limits: things in view at once left alone (safixes.ini)", 0); return; }
+    for (u32 i = 0; i < 3; i++) if (rd32(lods[i]) != 0xB748F8) want = 0;
+    for (u32 i = 0; i < 4; i++) if (rd32(ents[i]) != 0xB75898) want = 0;
+    if (!want) { say("limits: things in view at once left alone: the game's own two lists of 1000 are not there (another mod changed it, or this is not 1.0 US)", 0); return; }
+    u32 room = VirtualAlloc(0, (u32)want * 8 + 64, 0x3000, 4), ok = 1;
+    if (!room) { say("limits: things in view at once NOT raised: no memory for the lists", 0); return; }
+    u32 lod_at = room, ent_at = room + (u32)want * 4 + 32;
+    for (u32 i = 0; i < 3; i++) ok &= poke(lods[i], &lod_at, 4) != 0;
+    for (u32 i = 0; i < 4; i++) ok &= poke(ents[i], &ent_at, 4) != 0;
+    if (ok) { visible_room = (u32)want; s(&o, "limits: things in view at once raised from 1000 to "); n(&o, (u32)want); s(&o, " (entities, and as many distant stand-ins)"); }
+    else s(&o, "limits: things in view at once NOT fully changed: Windows refused a write");
+    SAY(o);
+}
+static void visible_tick(void)                               /* says once when the game's own 1000 would have been passed */
+{
+    static u32 told;
+    u32 ents = rd32(0xB76844), lods = rd32(0xB76840);
+    if (told || (ents <= 1000 && lods <= 1000)) return;
+    told = 1;
+    LINE(o); s(&o, "limits: things in view at once: "); n(&o, ents); s(&o, " entities and "); n(&o, lods); s(&o, " distant stand-ins, past the game's own 1000. Without the raise this wrote over the game's memory"); SAY(o);
+}
 static void raise_limits(void)
 {
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) {
@@ -531,6 +563,7 @@ static void __cdecl hud_hook(void)
     if (traffic_on) traffic_tick();
     if (guard_on) streaming_guard();
     if (drawn_room) drawn_tick();
+    if (visible_room) visible_tick();
 }
 static void take_hud_call(u32 exe, u32 exe_end)
 {
@@ -541,7 +574,7 @@ static void take_hud_call(u32 exe, u32 exe_end)
     guard_on = guard_free_mb > 0;
     if (!traffic_on) say("traffic: variety off (safixes.ini)", 0);
     if (!guard_on) say("streaming: low-space watch off (safixes.ini)", 0);
-    if (!traffic_on && !guard_on && !drawn_room) return;
+    if (!traffic_on && !guard_on && !drawn_room && !visible_room) return;
     /* The call must be there, going to CHud::Draw or to another plugin that took it first (which is then called in turn). */
     u32 target = HUD_CALL + 5 + rd32(HUD_CALL + 1);
     u32 rel = (u32)(uptr)hud_hook - (HUD_CALL + 5);
@@ -718,7 +751,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 10: models drawn at once)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 11: things in view at once)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
@@ -742,6 +775,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
     record_crashes();
     raise_limits();
     raise_drawn();
+    raise_visible();
     widen_stores(exe_end);
     raise_references();
     raise_streaming();
