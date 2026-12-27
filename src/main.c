@@ -229,7 +229,17 @@ static void radio_menu_guard(void)
         if (memcmp(q, was, sizeof was)) continue;
         memcpy(q, now, sizeof now); done++;
     }
-    if (done) LOG("radio: an open menu counts as a pause (%d of 2 checks), so the audio settings keep and change the station as in a paused game", done);
+    {   /* 0x4e82a4, a station picked by the player: when paused it goes to the menu's handler and starts at once,
+         * otherwise to the in-game retune, which does not run while the menu is open. Same test with dl, 20 bytes. */
+        static const uint8_t was[20] = { 0x8a,0x15,0x49,0xcb,0xb7,0x00, 0x84,0xd2, 0x75,0x13, 0x8a,0x15,0x48,0xcb,0xb7,0x00, 0x84,0xd2, 0x75,0x09 };
+        static const uint8_t now[20] = { 0x66,0x8b,0x15,0x48,0xcb,0xb7,0x00,  /* mov dx, [code pause, user pause] */
+                                         0x0a,0xd6,                           /* or  dl, dh */
+                                         0x0a,0x15,0xa4,0x67,0xba,0x00,       /* or  dl, [menu open] */
+                                         0x75,0x0c, 0x90,0x90,0x90 };         /* jnz paused */
+        uint8_t *q = P(0x4e82a4);
+        if (!memcmp(q, was, sizeof was)) { memcpy(q, now, sizeof now); done++; }
+    }
+    if (done) LOG("radio: an open menu counts as a pause (%d of 3 checks), so the audio settings keep and change the station as in a paused game", done);
 }
 static void raise_game_limits(void)
 {
