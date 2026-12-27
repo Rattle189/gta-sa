@@ -187,7 +187,7 @@ FN(k_GetStartupInfoA) { memset(P(a[0]), 0, 68); *(uint32_t *)P(a[0]) = 68; retur
 /* Libraries we provide ourselves get a token handle; their functions come from the import table. */
 /* dpnhpast is only probed for presence by the game's DirectX version check */
 static const char *const modules[] = { "ddraw", "dinput", "dinput8", "d3d8", "d3d9", "dsound", "dpnhpast", "steam_api", "user32", "kernel32",
-                                       "kernelbase", "advapi32", "shell32", "gdi32", "ole32", "winmm", "version", "shlwapi", "comctl32", "psapi", "ntdll" };
+                                       "kernelbase", "advapi32", "shell32", "gdi32", "ole32", "winmm", "version", "shlwapi", "comctl32", "psapi", "ntdll", "xinput1_3" };
 #define STEAM_MOD 7
 #define NMOD (int)(sizeof modules / sizeof *modules)
 static uint32_t module_handle(const char *name, int loadable)
@@ -787,11 +787,25 @@ EXT(d_Direct3DCreate8) EXT(d_CoInitialize) EXT(d_CoCreateInstance) EXT(d_DirectS
 
 #define K "KERNEL32.dll"
 #define U "USER32.dll"
+/* FindResourceA: names and types are numbers or text; text goes to the wide version as 16-bit characters. */
+static uint64_t k_FindResourceA(uint32_t *a)
+{
+    uint32_t b[3] = { a[0], a[1], a[2] }; uint16_t *w[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++) if (b[1 + i] > 0xffff) {
+        const unsigned char *t = P(b[1 + i]); size_t n = strlen((const char *)t);
+        w[i] = lalloc(2 * n + 2, 1); for (size_t k = 0; k < n; k++) w[i][k] = t[k];
+        b[1 + i] = G(w[i]);
+    }
+    uint64_t r = k_FindResourceW(b);
+    for (int i = 0; i < 2; i++) if (w[i]) lfree(w[i]);
+    return r;
+}
+static uint64_t k_one_(uint32_t *a) { (void)a; return 1; }
 const struct import_def import_defs[] = {
     {K,"VirtualProtect",4,k_VirtualProtect}, {K,"GetOEMCP",0,k_GetOEMCP}, {K,"GetACP",0,k_GetACP},
     {K,"IsBadCodePtr",1,k_IsBadPtr}, {K,"IsBadReadPtr",2,k_IsBadPtr}, {K,"IsBadWritePtr",2,k_IsBadPtr},
     {K,"GetStringTypeW",4,k_GetStringTypeW}, {K,"GetStringTypeA",5,k_GetStringTypeA},
-    {K,"IsValidCodePage",1,k_IsValidCodePage}, {K,"IsValidLocale",2,k_IsValidLocale}, {K,"EnumSystemLocalesA",2,NULL},
+    {K,"IsValidCodePage",1,k_IsValidCodePage}, {K,"IsValidLocale",2,k_IsValidLocale}, {K,"EnumSystemLocalesA",2,k_one_},
     {K,"GetLocaleInfoA",4,k_GetLocaleInfoA}, {K,"GetLocaleInfoW",4,NULL}, {K,"GetCPInfo",2,k_GetCPInfo},
     {K,"GetDateFormatA",6,NULL}, {K,"GetTimeFormatA",6,NULL}, {K,"VirtualQuery",3,k_VirtualQuery},
     {K,"GetTickCount",0,k_GetTickCount}, {K,"sa_loader_memstats",2,loader_memstats_call}, {K,"GetModuleHandleA",1,k_GetModuleHandleA}, {K,"GetProcAddress",2,k_GetProcAddress},
@@ -820,7 +834,7 @@ const struct import_def import_defs[] = {
     {K,"GetLogicalDriveStringsA",2,k_GetLogicalDriveStringsA}, {K,"SetErrorMode",1,k_SetErrorMode}, {K,"GlobalMemoryStatus",1,k_GlobalMemoryStatus},
     {K,"GetVersionExA",1,k_GetVersionExA}, {K,"GetCommandLineA",0,k_GetCommandLineA}, {K,"GetFullPathNameA",4,k_GetFullPathNameA},
     {K,"GetSystemInfo",1,k_GetSystemInfo}, {K,"IsProcessorFeaturePresent",1,k_IsProcessorFeaturePresent},
-    {K,"LockResource",1,k_LockResource}, {K,"LoadResource",2,k_LoadResource}, {K,"SizeofResource",2,k_SizeofResource}, {K,"FindResourceA",3,NULL},
+    {K,"LockResource",1,k_LockResource}, {K,"LoadResource",2,k_LoadResource}, {K,"SizeofResource",2,k_SizeofResource}, {K,"FindResourceA",3,k_FindResourceA},
     {K,"FindResourceW",3,k_FindResourceW},
     {K,"ReleaseMutex",1,k_ReleaseMutex}, {K,"CreateMutexA",3,k_CreateMutexA}, {K,"GetCurrentProcessId",0,k_GetCurrentProcessId}, {K,"PeekNamedPipe",6,k_PeekNamedPipe},
     {K,"GetSystemDirectoryA",2,k_GetSystemDirectoryA}, {K,"GetModuleFileNameA",3,k_GetModuleFileNameA},

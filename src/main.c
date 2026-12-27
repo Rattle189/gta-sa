@@ -130,7 +130,7 @@ static const struct { const struct import_def *defs; const int *count; } def_tab
     { import_defs, &import_def_count }, { extra_defs, &extra_def_count }, { bass_defs, &bass_def_count },
     { ucrt_defs, &ucrt_def_count }, { net_defs, &net_def_count }, { steam_defs, &steam_def_count }, { curl_defs, &curl_def_count },
 };
-static const char *def_dll(const char *dll) { return !strncasecmp(dll, "api-ms-win-crt-", 15) || !strcasecmp(dll, "ucrtbase.dll") || !strcasecmp(dll, "msvcrt.dll") ? "ucrt" : dll; }
+static const char *def_dll(const char *dll) { return !strncasecmp(dll, "api-ms-win-crt-", 15) || !strcasecmp(dll, "ucrtbase.dll") || !strcasecmp(dll, "msvcrt.dll") || !strcasecmp(dll, "msvcr100.dll") || !strcasecmp(dll, "msvcp100.dll") ? "ucrt" : dll; }
 static const struct import_def *find_def(const char *dll, const char *name)
 {
     for (size_t t = 0; t < sizeof def_tables / sizeof def_tables[0]; t++)
@@ -143,7 +143,7 @@ static const struct import_def *find_def(const char *dll, const char *name)
 
 int import_available(const char *dll, const char *name)
 {
-    if (!strcasecmp(dll, "msvcrt.dll") && ucrt_symbol_known(name)) return 1;
+    if (!strcmp(def_dll(dll), "ucrt") && ucrt_symbol_known(name)) return 1;
     const struct import_def *d = find_def(dll, name);
     return !d ? -1 : d->fn != NULL;
 }
@@ -201,6 +201,7 @@ void loader_frame_tick(void)
  * nowhere to go and the game crashes. Each number is only changed if the expected instruction is
  * there, so another version of the game, or a limit adjuster that got there first, is left alone.
  * SA_STOCK_LIMITS=1 keeps the game's own sizes. */
+static uint32_t *store_extra_n[5];
 static int reference_records = 3000;
 static time_t start_time;
 static int stream_mb = -1, addrspace_mb = 3840;   /* -streammem and -addrspace */
@@ -242,6 +243,7 @@ static void radio_menu_guard(void)
     }
     if (done) LOG("radio: an open menu counts as a pause (%d of 3 checks), so the audio settings keep and change the station as in a paused game", done);
 }
+static void widen_model_stores(void);
 static void raise_game_limits(void)
 {
     static const struct { uint32_t at, was, now; const char *what; } limits[] = {
@@ -255,6 +257,7 @@ static void raise_game_limits(void)
         { 0x550fb9, 500, 2000, "entry info" },
         { 0x551096, 350, 700, "objects" },
         { 0x5510ce, 2500, 5000, "dummies" },
+        { 0x55105e, 13000, 40000, "buildings" },     /* map packs: The Improved Classic places more than 13000 */
     };
     /* One structure per loaded vehicle model, 50 in the game: "push 50" with a one-byte operand, so 127 is the most it can say. */
     if (image_base == 0x400000 && image_size >= 0x200000 && !getenv("SA_STOCK_LIMITS")) {
@@ -306,6 +309,73 @@ static void raise_game_limits(void)
             reference_records = RECORDS;
             LOG("room for entity reference records raised from 3000 to %d", RECORDS);
         }
+    }
+    widen_model_stores();
+}
+
+/* Model stores. Every object type a map file defines gets a record from a fixed store, one store per kind: 92 for
+ * animated objects ("anim" lines), 169 for timed ones, 70 for breakable ones, 51 for weapons. A map mod that defines
+ * one more makes the game take the record after the last, which is the next store's memory, and it dies reading its
+ * .ide files (0x4c675a at the 93rd animated object). The stores are plain arrays that the game also walks when it
+ * shuts down, so they stay where they are. The routine that hands out a record is taken over instead, with a few
+ * instructions of our own: while the game's store has room they do what the game did; after that the record comes
+ * from extra room of ours, made as a copy of the store's last record, taken while it is still unused.
+ * The takeover sits on the five bytes after the routine's first instruction, where no number is that a limit
+ * adjuster would change, and is only made when the routine reads as the game's own. */
+static void widen_model_stores(void)
+{
+    /* mid: what follows the routine's first instruction, up to the one that adds the store's address:
+     * "push esi / lea esi, [eax+eax*N] / inc eax", or for the plain store "push esi / mov esi, eax / shl esi, 5". */
+    static const struct { uint32_t fn, count_at, base, size, own, now; uint8_t midlen, mid[6]; const char *what; } st[5] = {
+        { 0x4c6740, 0xB1E958, 0xB1E95C, 0x24, 92, 500, 5, { 0x56, 0x8d, 0x34, 0xc0, 0x40 }, "animated objects" },
+        { 0x4c66b0, 0xB1C960, 0xB1C964, 0x24, 169, 1000, 5, { 0x56, 0x8d, 0x34, 0xc0, 0x40 }, "timed objects" },
+        { 0x4c6650, 0xB1BF58, 0xB1BF5C, 0x24, 70, 300, 5, { 0x56, 0x8d, 0x34, 0xc0, 0x40 }, "breakable objects" },
+        { 0x4c6710, 0xB1E158, 0xB1E15C, 0x28, 51, 200, 5, { 0x56, 0x8d, 0x34, 0x80, 0x40 }, "weapon models" },
+        { 0x4c6620, 0xAAE950, 0xAAE954, 0x20, 14000, 30000, 6, { 0x56, 0x8b, 0xf0, 0xc1, 0xe6, 0x05 }, "plain objects" },
+    };
+    uint8_t *page = NULL;
+    for (int i = 0; i < 5; i++) {
+        uint8_t *q = P(st[i].fn); uint32_t a, b; memcpy(&a, q + 1, 4); memcpy(&b, q + 0xd, 4);
+        if (q[0] != 0xa1 || a != st[i].count_at || memcmp(q + 5, st[i].mid, st[i].midlen) || b != st[i].base) {
+            LOG("room for %s left alone: the routine is not the game's own (a limit adjuster changed it, or this is not 1.0 US)", st[i].what); continue;
+        }
+        if (!page && !(page = low_map(0x1000, 0))) return;      /* five times 0x200 fits */
+        uint8_t *c = page + i * 0x200, *d = c + 0x100;                   /* code, then the template and the count of extras */
+        uint32_t tmpl = G(d), extra_n = G(d + 0x30), cap = st[i].now - st[i].own;
+        uint32_t extra = G(lalloc(cap * st[i].size, 1)), last = st[i].base + (st[i].own - 1) * st[i].size, words = st[i].size / 4;
+        memset(d, 0, 0x40);
+        int n = 0, j_l1, j_extra, orig, j_ok, j_s1, j_s2;
+#define B(...) do { const uint8_t t_[] = { __VA_ARGS__ }; memcpy(c + n, t_, sizeof t_); n += sizeof t_; } while (0)
+#define D(v) do { uint32_t v_ = (v); memcpy(c + n, &v_, 4); n += 4; } while (0)
+        /* a limit adjuster loaded after us may point the routine at a store of its own: then it is its store, its rules */
+        B(0x81, 0x3d); D(st[i].fn + 0xd); D(st[i].base); B(0x75, 0); j_s1 = n;
+        B(0x81, 0x3d); D(st[i].fn + 1); D(st[i].count_at); B(0x75, 0); j_s2 = n;
+        B(0x3d); D(st[i].own); B(0x73, 0); j_extra = n;                  /* cmp eax, own / jae EXTRA */
+        B(0xc7, 0x05); D(extra_n); D(0);                                 /* the game's own store has room (again): ours starts afresh */
+        B(0x83, 0x3d); D(tmpl); B(0x00, 0x75, 0); j_l1 = n;              /* template already taken? */
+        B(0x56, 0x57, 0x51, 0xbe); D(last); B(0xbf); D(tmpl); B(0xb9); D(words); B(0xf3, 0xa5, 0x59, 0x5f, 0x5e);   /* the last record is still as the game made it */
+        c[j_l1 - 1] = (uint8_t)(n - j_l1);
+        orig = n;
+        c[j_s1 - 1] = (uint8_t)(orig - j_s1); c[j_s2 - 1] = (uint8_t)(orig - j_s2);
+        memcpy(c + n, st[i].mid, st[i].midlen); n += st[i].midlen;
+        B(0xe9); D(st[i].fn + 5 + st[i].midlen - (G(c + n) + 4));   /* the game's own way on */
+        c[j_extra - 1] = (uint8_t)(n - j_extra);
+        B(0x83, 0x3d); D(tmpl); B(0x00, 0x74, 0); c[n - 1] = (uint8_t)(orig - n);        /* no template: as the game would */
+        B(0xa1); D(extra_n); B(0x3d); D(cap); B(0x72, 0); j_ok = n;
+        B(0xa1); D(st[i].count_at); B(0xeb, 0); c[n - 1] = (uint8_t)(orig - n);          /* our room is full too */
+        c[j_ok - 1] = (uint8_t)(n - j_ok);
+        B(0x69, 0xc0); D(st[i].size); B(0x05); D(extra);                 /* record = extra + n * size */
+        B(0x56, 0x57, 0x51, 0x89, 0xc7, 0xbe); D(tmpl); B(0xb9); D(words); B(0xf3, 0xa5, 0x59, 0x5f, 0x89, 0xc6);
+        B(0xff, 0x05); D(extra_n);
+        B(0x8b, 0x06, 0x8b, 0xce, 0xff, 0x50, 0x18);                     /* the record's Init */
+        B(0x8b, 0x4c, 0x24, 0x08, 0x89, 0x34, 0x8d); D(0xA9B0C8);        /* models[id] = record */
+        B(0x8b, 0xc6, 0x5e, 0xc3);
+#undef B
+#undef D
+        uint32_t rel = G(c) - (st[i].fn + 10);
+        q[5] = 0xe9; memcpy(q + 6, &rel, 4);
+        store_extra_n[i] = (uint32_t *)(d + 0x30);
+        LOG("room for %s raised from %u to %u", st[i].what, st[i].own, st[i].now);
     }
 }
 
@@ -536,6 +606,12 @@ static void crash_details(greg_t *g, uint32_t *sp)
         fprintf(stderr, " %s %u/%u,", pools[i].name, used, q[2]);
     }
     fprintf(stderr, " reference records free %d; %llu s since start\n", free_references(), (unsigned long long)(time(NULL) - start_time));
+    {   /* model lists: the game's own count, plus what went into our extra room */
+        static const struct { uint32_t count_at; const char *what; } ml[5] = { { 0xB1E958, "animated" }, { 0xB1C960, "timed" }, { 0xB1BF58, "breakable" }, { 0xB1E158, "weapon" }, { 0xAAE950, "plain" } };
+        fprintf(stderr, "[sa]   model lists:");
+        for (int i = 0; i < 5; i++) if (store_extra_n[i]) fprintf(stderr, " %s %u+%u%s", ml[i].what, *(uint32_t *)P(ml[i].count_at), *store_extra_n[i], *(store_extra_n[i] - 12) ? "" : " (no template)");
+        fprintf(stderr, "\n");
+    }
 }
 /* -memlog: one line a second about where the game's memory stands, written out at once so that the
  * last line survives a crash. Runs on its own thread and only reads. */

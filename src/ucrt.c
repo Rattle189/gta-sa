@@ -598,7 +598,33 @@ SFN(c_endthreadex) { uint32_t code = a[0]; return k_ExitThread(&code); }
  * variables, and setjmp/longjmp, which have to run as the plugin's own machine code because they save and restore
  * its registers. The buffer holds ebp, ebx, edi, esi, the stack pointer after the return, the return address and
  * the head of the exception handler chain. */
-static const char *const crt_symbols[] = { "_iob", "__mb_cur_max", "_setjmp3", "_setjmp", "longjmp" };
+static const char *const crt_symbols[] = { "_iob", "__mb_cur_max", "_setjmp3", "_setjmp", "longjmp",
+    /* std::exception of the 2010 runtime, whose members take "this" in ecx: a table pointer, the message, a flag */
+    "??0exception@std@@QAE@ABQBD@Z", "??0exception@std@@QAE@ABV01@@Z", "??1exception@std@@UAE@XZ",
+    "?what@exception@std@@UBEPBDXZ", "?_type_info_dtor_internal_method@type_info@@QAEXXZ" };
+static uint32_t cxx_symbol(const char *name)
+{
+    static uint32_t at;                     /* one block: table (2 pointers), text, then the routines */
+    enum { DEL = 0x20, WHAT = 0x28, CTOR = 0x38, COPY = 0x50, DTOR = 0x68 };
+    if (!at) {
+        uint8_t *b = lalloc(0x80, 1); uint32_t g = G(b), v;
+        v = g + DEL; memcpy(b, &v, 4); v = g + WHAT; memcpy(b + 4, &v, 4);
+        strcpy((char *)b + 8, "unknown exception");
+        static const uint8_t del[] = { 0x8b,0xc1, 0xc2,0x04,0x00 };                      /* deleting destructor: return this */
+        uint8_t what[] = { 0x8b,0x41,0x04, 0x85,0xc0, 0x75,0x05, 0xb8,0,0,0,0, 0xc3 };   /* the message, or the text above */
+        uint8_t ctor[] = { 0x8b,0x44,0x24,0x04, 0x8b,0x00, 0x90, 0x89,0x41,0x04, 0xc7,0x41,0x08,0,0,0,0, 0xc7,0x01,0,0,0,0, 0x8b,0xc1, 0xc2,0x04,0x00 };
+        uint8_t copy[] = { 0x8b,0x44,0x24,0x04, 0x8b,0x40,0x04, 0x89,0x41,0x04, 0xc7,0x41,0x08,0,0,0,0, 0xc7,0x01,0,0,0,0, 0x8b,0xc1, 0xc2,0x04,0x00 };
+        v = g + 8; memcpy(what + 8, &v, 4); memcpy(ctor + 19, &g, 4); memcpy(copy + 19, &g, 4);
+        memcpy(b + DEL, del, sizeof del); memcpy(b + WHAT, what, sizeof what);
+        memcpy(b + CTOR, ctor, sizeof ctor); memcpy(b + COPY, copy, sizeof copy); b[DTOR] = 0xc3;
+        at = g;
+    }
+    if (!strcmp(name, "??0exception@std@@QAE@ABQBD@Z")) return at + CTOR;
+    if (!strcmp(name, "??0exception@std@@QAE@ABV01@@Z")) return at + COPY;
+    if (!strcmp(name, "?what@exception@std@@UBEPBDXZ")) return at + WHAT;
+    if (!strcmp(name, "??1exception@std@@UAE@XZ") || !strcmp(name, "?_type_info_dtor_internal_method@type_info@@QAEXXZ")) return at + DTOR;
+    return 0;
+}
 int ucrt_symbol_known(const char *name)
 {
     for (size_t i = 0; i < sizeof crt_symbols / sizeof crt_symbols[0]; i++) if (!strcmp(name, crt_symbols[i])) return 1;
@@ -635,6 +661,8 @@ uint32_t ucrt_symbol(const char *name)
     } else if (!strcmp(name, "_setjmp3") || !strcmp(name, "_setjmp")) {
         if (!sj) { void *c = lalloc(sizeof setjmp_code, 0); memcpy(c, setjmp_code, sizeof setjmp_code); sj = G(c); }
         r = sj;
+    } else if (name[0] == '?') {
+        r = cxx_symbol(name);
     } else if (!strcmp(name, "longjmp")) {
         if (!lj) { void *c = lalloc(sizeof longjmp_code, 0); memcpy(c, longjmp_code, sizeof longjmp_code); lj = G(c); }
         r = lj;
@@ -643,8 +671,29 @@ uint32_t ucrt_symbol(const char *name)
     return r;
 }
 
+/* The 2010 runtime (msvcr100.dll, msvcp100.dll), for plugins built with Visual C++ 2010. Written from the public
+ * documentation of each function; what it shares with the other runtimes is in the table already. */
+SFN(c_strcpy_s) { char *d = P(a[0]); const char *s = P(a[2]); size_t n = a[2] ? strlen(s) : 0; if (!a[0] || !a[1]) return 22; if (!a[2] || n >= a[1]) { *d = 0; return a[2] ? 34 : 22; } memcpy(d, s, n + 1); return 0; }
+SFN(c_strcat_s) { char *d = P(a[0]); const char *s = P(a[2]); if (!a[0] || !a[1]) return 22; size_t have = strnlen(d, a[1]), n = a[2] ? strlen(s) : 0; if (!a[2] || have + n >= a[1]) { *d = 0; return a[2] ? 34 : 22; } memcpy(d + have, s, n + 1); return 0; }
+SFN(c_vsprintf_s)                           /* (buffer, size, format, arguments) */
+{
+    size_t n; char *s = format_guest(P(a[2]), a[3], 0, &n); uint32_t r = (uint32_t)n;
+    if (!a[0] || !a[1]) r = (uint32_t)-1; else if (n < a[1]) memcpy(P(a[0]), s, n), ((char *)P(a[0]))[n] = 0; else { *(char *)P(a[0]) = 0; r = (uint32_t)-1; }
+    free(s);
+    return r;
+}
+SFN(c_old_sscanf) { return (uint32_t)scan_guest(P(a[0]), P(a[1]), G(a + 2)); }
+SFN(c_first_arg) { return a[0]; }           /* _onexit, __dllonexit: taken note of; a plugin is never unloaded before the game ends */
+SFN(c_cxx_fatal) { LOG("a plugin's C++ runtime gave up (an exception nobody catches, or a pure virtual call), called from 0x%x", a[-1]); _exit(3); }
+SFN(c_length_error) { LOG("a plugin's C++ runtime gave up: %s, called from 0x%x", a[0] ? (char *)P(a[0]) : "length error", a[-1]); _exit(3); }
 #define C "ucrt"
 const struct import_def ucrt_defs[] = {
+    {C,"_malloc_crt",-1,c_malloc}, {C,"??2@YAPAXI@Z",-1,c_malloc}, {C,"??3@YAXPAX@Z",-1,c_free}, {C,"_encoded_null",-1,c_zero},
+    {C,"_crt_debugger_hook",-1,c_zero}, {C,"__clean_type_info_names_internal",-1,c_zero}, {C,"__CppXcptFilter",-1,c_zero},
+    {C,"_except_handler4_common",-1,c_one}, {C,"_onexit",-1,c_first_arg}, {C,"__dllonexit",-1,c_first_arg},
+    {C,"strcpy_s",-1,c_strcpy_s}, {C,"strcat_s",-1,c_strcat_s}, {C,"vsprintf_s",-1,c_vsprintf_s}, {C,"sscanf",-1,c_old_sscanf},
+    {C,"?terminate@@YAXXZ",-1,c_cxx_fatal}, {C,"_purecall",-1,c_cxx_fatal}, {C,"_CxxThrowException",2,c_cxx_fatal},
+    {C,"?_Xlength_error@std@@YAXPBD@Z",-1,c_length_error},
     {C,"malloc",-1,c_malloc}, {C,"free",-1,c_free}, {C,"realloc",-1,c_realloc}, {C,"_msize",-1,c_msize},
     {C,"_aligned_malloc",-1,c_aligned_malloc}, {C,"_aligned_free",-1,c_aligned_free},
     {C,"memchr",-1,c_memchr}, {C,"memcmp",-1,c_memcmp}, {C,"memcpy",-1,c_memcpy}, {C,"memmove",-1,c_memmove}, {C,"memset",-1,c_memset},

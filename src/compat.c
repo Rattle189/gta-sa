@@ -390,7 +390,22 @@ SFN(c_GetLargePageMinimum) { (void)a; return 0; }                       /* no la
 SFN(c_GetWindowThreadProcessId) { extern uint64_t k_GetCurrentThreadId(uint32_t *); if (a[1]) *(uint32_t *)P(a[1]) = (uint32_t)getpid(); return a[0] ? k_GetCurrentThreadId(a) : 0; }
 SFN(c_reg_not_found) { (void)a; return 2; }                             /* ERROR_FILE_NOT_FOUND: there is no registry */
 uint64_t wo_Open(uint32_t *), wo_Close(uint32_t *), wo_PrepareHeader(uint32_t *), wo_UnprepareHeader(uint32_t *), wo_Write(uint32_t *), wo_Reset(uint32_t *), wo_GetNumDevs(uint32_t *);   /* dsound.c */
+/* Small things plugins of map and graphics packs ask for. */
+#include <sys/random.h>
+SFN(c_random_bytes) { uint8_t *p = P(a[0]); size_t left = a[1]; while (left) { ssize_t n = getrandom(p, left, 0); if (n <= 0) return 0; p += n; left -= (size_t)n; } return 1; }   /* SystemFunction036 (RtlGenRandom) */
+SFN(c_no_more) { (void)a; return 0; }                    /* Process32First/Next: no other processes to show */
+SFN(c_no_controller) { (void)a; return 1167; }           /* XInputGetState/SetState: ERROR_DEVICE_NOT_CONNECTED */
+SFN(c_no_mixer) { (void)a; return 2; }                   /* mixerOpen: MMSYSERR_BADDEVICEID */
+SFN(c_acm_no) { if (a[2]) *(uint32_t *)P(a[2]) = 0; return 512; }   /* acmStreamSize: ACMERR_NOTPOSSIBLE */
+SFN(c_not_supported) { (void)a; return 50; }             /* DisplayConfigGetDeviceInfo: ERROR_NOT_SUPPORTED */
 const struct import_def compat_defs[] = {
+    {"ADVAPI32.dll","SystemFunction036",2,c_random_bytes}, {"KERNEL32.dll","FreeResource",1,c_zero},
+    {"KERNEL32.dll","Process32First",2,c_no_more}, {"KERNEL32.dll","Process32Next",2,c_no_more},
+    {"KERNEL32.dll","SetDllDirectoryA",1,c_one}, {"KERNEL32.dll","SetPriorityClass",2,c_one},
+    {"USER32.dll","DisplayConfigGetDeviceInfo",1,c_not_supported},
+    {"XINPUT1_3.dll","#2",2,c_no_controller}, {"XINPUT1_3.dll","#100",2,c_no_controller}, {"XINPUT1_3.dll","#3",2,c_no_controller},
+    {"XINPUT1_3.dll","XInputGetState",2,c_no_controller}, {"XINPUT1_3.dll","XInputSetState",2,c_no_controller},
+    {"WINMM.DLL","mixerOpen",5,c_no_mixer}, {"MSACM32.dll","acmStreamSize",4,c_acm_no},
     {"WINMM.DLL","waveOutOpen",6,wo_Open}, {"WINMM.DLL","waveOutClose",1,wo_Close}, {"WINMM.DLL","waveOutPrepareHeader",3,wo_PrepareHeader},
     {"WINMM.DLL","waveOutUnprepareHeader",3,wo_UnprepareHeader}, {"WINMM.DLL","waveOutWrite",3,wo_Write}, {"WINMM.DLL","waveOutReset",1,wo_Reset},
     {"WINMM.DLL","waveOutGetNumDevs",0,wo_GetNumDevs},
