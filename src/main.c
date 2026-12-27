@@ -935,6 +935,8 @@ static void usage(const char *self, int code)
         "  --licenses           show the licences of the libraries packed into this program\n"
         "  -fullscreen          fill the screen without changing its mode (borderless; the default).\n"
         "                       The game's picture is stretched to the screen.\n"
+        "  -audiodevice NAME    play through the sound output whose name contains NAME instead of the\n"
+        "                       system's default (SA_AUDIO_DEVICE=NAME too); an unknown name lists the outputs\n"
         "  -background          keep the game and its sound running while another window has focus;\n"
         "                       keyboard and mouse do not reach the game meanwhile (SA_BACKGROUND=1 too)\n"
         "  -exclusive           fullscreen that switches the screen to the game's resolution, as old\n"
@@ -1004,6 +1006,7 @@ int main(int argc, char **argv)
         else if (!strcmp(o, "exclusive")) opt.fullscreen = 2;
         else if (!strcmp(o, "windowed")) opt.fullscreen = 0;
         else if (!strcmp(o, "background")) opt.background = 1;
+        else if (!strcmp(o, "audiodevice") && i + 1 < argc) opt.audio_device = argv[++i];
         else if (!strcmp(o, "opengl")) opt.opengl = 1;
         else if (!strcmp(o, "vulkan")) opt.opengl = 0;
         else if (!strcmp(o, "fps")) opt.fps = number_arg(argc, argv, &i, argv[0]);

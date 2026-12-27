@@ -35,6 +35,24 @@ static struct { float p[3], front[3], top[3], rolloff; } listener = { {0,0,0}, {
 static struct buffer *playing_list;                                    /* all secondary buffers */
 static pthread_mutex_t mix_lock = PTHREAD_MUTEX_INITIALIZER;
 static SDL_AudioStream *stream;
+/* The playback device to open: the system's default, or with -audiodevice NAME (SA_AUDIO_DEVICE=NAME) the first one
+ * whose name contains NAME, letter case ignored. An unknown name lists what there is and falls back to the default. */
+static SDL_AudioDeviceID out_device(void)
+{
+    static SDL_AudioDeviceID chosen; static int looked;
+    if (looked) return chosen ? chosen : SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    looked = 1;
+    const char *want = opt.audio_device ? opt.audio_device : getenv("SA_AUDIO_DEVICE");
+    if (!want || !*want) return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    int n = 0; SDL_AudioDeviceID *ids = SDL_GetAudioPlaybackDevices(&n);
+    for (int i = 0; ids && i < n && !chosen; i++) { const char *nm = SDL_GetAudioDeviceName(ids[i]); if (nm && SDL_strcasestr(nm, want)) { chosen = ids[i]; fprintf(stderr, "[sa] sound goes to \"%s\"\n", nm); } }
+    if (!chosen) {
+        fprintf(stderr, "[sa] no sound output has \"%s\" in its name; using the default. The outputs are:\n", want);
+        for (int i = 0; ids && i < n; i++) fprintf(stderr, "[sa]   %s\n", SDL_GetAudioDeviceName(ids[i]));
+    }
+    SDL_free(ids);
+    return chosen ? chosen : SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+}
 
 /* ---- reverb ---------------------------------------------------------------
  * The game drives an EAX 4 reverb: it picks an environment, sets the reverb's overall level
@@ -231,7 +249,7 @@ static void start_output(void)
     if (stream) return;
     if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) { LOG("SDL audio is unavailable (%s): the game will be silent", SDL_GetError()); return; }
     SDL_AudioSpec spec = { SDL_AUDIO_S16, 2, OUT_RATE };
-    stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, mix, NULL);
+    stream = SDL_OpenAudioDeviceStream(out_device(), &spec, mix, NULL);
     if (!stream) { LOG("cannot open an audio device (%s): the game will be silent", SDL_GetError()); return; }
     SDL_ResumeAudioStreamDevice(stream);
     LOG("DirectSound: mixing to SDL audio, 44.1 kHz stereo");
@@ -621,7 +639,7 @@ FN(wo_Open)
     if (!w) { pthread_mutex_unlock(&wo_lock); return 4; }                  /* MMSYSERR_ALLOCATED */
     memset(w, 0, sizeof *w);
     SDL_AudioSpec spec = { fmt, ch, (int)rate };
-    w->st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    w->st = SDL_OpenAudioDeviceStream(out_device(), &spec, NULL, NULL);
     if (!w->st) { pthread_mutex_unlock(&wo_lock); LOG("waveOut: no audio stream (%s)", SDL_GetError()); return 2; }
     SDL_ResumeAudioStreamDevice(w->st);
     w->used = 1; w->frame_bytes = ch * bits / 8; w->cb_kind = a[5] & 0x70000; w->cb = a[3]; w->inst = a[4];

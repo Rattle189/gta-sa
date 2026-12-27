@@ -82,6 +82,7 @@ Without a path the game is looked for in `SA_GAME_EXE`, the place saved with `--
 | `-fullscreen` | borderless fullscreen, the picture stretched to the screen (the default) |
 | `-exclusive` | fullscreen that switches the screen to the game's resolution (on Wayland the desktop scales instead) |
 | `-background` | keep the game and its sound running while another window has focus; keyboard and mouse do not reach it meanwhile (`SA_BACKGROUND=1` does the same) |
+| `-audiodevice NAME` | play through the sound output whose name contains NAME instead of the default (`SA_AUDIO_DEVICE=NAME` too); an unknown name lists the outputs |
 | `-windowed` | a window of the game's resolution |
 | `-width N -height N` (`-w`, `-h`) | resolution for this run |
 | `-colormode 16\|32` | colour depth for this run |
