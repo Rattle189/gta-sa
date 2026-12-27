@@ -170,9 +170,13 @@ static void raise_streaming(void)
     if (want > 0 && want < 50) want = 50;
     if (want > 3840) want = 3840;
     u32 mb = want > 0 ? (u32)want : address_space_mb >= 3800 ? 512 : address_space_mb >= 2900 ? 384 : 256;
-    if (want > 0 && mb > address_space_mb / 6) {
+    if (want > 0 && mb > address_space_mb / 3) {             /* it cannot fit: the game would load until Windows has no room left, and the watch below sleeps while a game loads */
+        LINE(w); s(&w, "streaming: "); n(&w, mb); s(&w, " MB asked for, cut to "); n(&w, address_space_mb / 3); s(&w, ": with "); n(&w, address_space_mb);
+        s(&w, " MB of address space and each MB costing two to three with Direct3D 9, more cannot fit"); SAY(w);
+        mb = address_space_mb / 3;
+    } else if (want > 0 && mb > address_space_mb / 6) {
         LINE(w); s(&w, "streaming: WARNING: "); n(&w, mb); s(&w, " MB asked for with "); n(&w, address_space_mb);
-        s(&w, " MB of address space. Each MB costs about three with Direct3D 9, so the game can run out of room before it gets there"); SAY(w);
+        s(&w, " MB of address space. Each MB costs two to three with Direct3D 9, so the game can run out of room before it gets there"); SAY(w);
     }
     const u8 *q = AT(0x5b8e64);
     if (q[0] != 0xc7 || q[1] != 0x05 || rd32(0x5b8e64 + 2) != 0x8A5A80 || rd32(0x5b8e64 + 6) != 0x3200000) {

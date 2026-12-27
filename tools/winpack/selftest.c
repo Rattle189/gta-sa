@@ -155,13 +155,12 @@ int main(void)
     fresh_game(1); top_mb = 3072; run("flag set, 3 GB");
     check(rd32(0x5b8e6a) == 384u << 20, "streaming 384 on 3 GB");
 
-    fresh_game(1); top_mb = 4096; set("MemoryMB", 3000); run("4 GB, 3000 MB asked for");
-    check(rd32(0x5b8e6a) == 3000u << 20, "streaming 3000");
-    check(*AT(0x4099c0) == 0x72 && *AT(0x409a69) == 0x72 && *AT(0x40d2c8) == 0x72 && *AT(0x40d3a7) == 0x72 && AT(0x40d7ce)[0] == 0x0f && AT(0x40d7ce)[1] == 0x82 && *AT(0x40e0ff) == 0x72 && *AT(0x40e115) == 0x73, "comparisons unsigned");
+    fresh_game(1); top_mb = 4096; set("MemoryMB", 4096); run("4 GB, 4096 MB asked for");
+    check(rd32(0x5b8e6a) == 1365u << 20 && *AT(0x4099c0) == 0x7c && strstr(logged, "cut to 1365") != 0, "streaming cut to a third of the address space");
+    fresh_game(1); top_mb = 4096; set("MemoryMB", 1000); run("4 GB, 1000 MB asked for");
+    check(rd32(0x5b8e6a) == 1000u << 20 && strstr(logged, "WARNING") != 0, "warning above a sixth");
 
-    fresh_game(1); top_mb = 4096; set("MemoryMB", 3000); W(0x40d3a7, 0x90); run("4 GB, 3000 MB asked for, one comparison unknown");
-    check(rd32(0x5b8e6a) == 2047u << 20 && *AT(0x4099c0) == 0x7c, "streaming held to 2047, comparisons untouched");
-
+    fresh_game(1); top_mb = 4096; 
     fresh_game(1); top_mb = 4096; set("MemoryMB", 600); run("4 GB, 600 MB asked for");
     check(rd32(0x5b8e6a) == 600u << 20 && strstr(logged, "WARNING") == 0, "no warning for a size that fits");
     fresh_game(1); top_mb = 4096; set("LowSpaceFreeMB", 0); set("Variety", 0); run("4 GB, watch and traffic off");
@@ -169,7 +168,7 @@ int main(void)
     fresh_game(1); top_mb = 4096; set("Variety", 0); run("4 GB, traffic off, watch on");
     check(rd32(HUD_CALL + 1) == (u32)(uptr)hud_hook - (HUD_CALL + 5) && guard_on && !traffic_on, "HUD call taken for the watch alone");
     fresh_game(0); set("MemoryMB", 2000); run("2 GB, 2000 MB asked for");
-    check(rd32(0x5b8e6a) == 2000u << 20 && strstr(logged, "WARNING") != 0, "warning when the address space is too small");
+    check(rd32(0x5b8e6a) == 682u << 20, "cut on 2 GB");
 
     fresh_game(0); w32(0x55113f, 5000); W(0x5b8fe3, 0x6a, 100); w32(0x5719bb, 9000); w32(0x5b8e6a, 512u << 20); W(0x4eb3d3, 0xe9); w32(HUD_CALL + 1, 0x500000 - (HUD_CALL + 5));
     run("another mod got there first: tasks, vehicle structures, references, streaming, one radio check, the HUD call inside the exe");
