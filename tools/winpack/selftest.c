@@ -257,7 +257,9 @@ int main(void)
         ctx[0xB0 / 4] = 0x11111111; ctx[0xC4 / 4] = STACK; ctx[0xB4 / 4] = STACK + 0x40;
         memset(AT(STACK), 0, 0x8000); w32(STACK + 4, 0x53BF10); w32(STACK + 8, 0x12345); w32(STACK + 0x20, 0x748DA5); w32(STACK + 0x30, 0xA10000);
         u32 *info[2] = { rec, ctx };
+        ctx[0xA4 / 4] = 0xB22CE4; w32(0xA9B0C8 + 418 * 4, 0xB22CE4); w32(0xB22CE4 + 0x1C, 0); *AT(0x8E4CC0 + 418 * 20 + 0x10) = 0;
         int r = on_fault(info); printf("%s", strstr(logged, "CRASH"));
+        check(strstr(logged, "CRASH: a register holds the record of model 418; its data in memory: NO (nothing loaded for it), load state 0") != 0, "recorder: a model's record in a register, and whether it is loaded");
         check(r == 0, "recorder passes the fault on");
         check(strstr(logged, "CRASH: bad memory access (0xc0000005) at gta_sa.exe+0x000c5a3d, writing 0x00000008, thread 4242") != 0, "recorder: what and where");
         check(strstr(logged, "eax 0x11111111") != 0 && strstr(logged, "esp 0x00b00000") != 0, "recorder: registers");
