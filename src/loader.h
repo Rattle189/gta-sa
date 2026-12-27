@@ -80,7 +80,7 @@ uint32_t com_new(const char *iface, const struct com_method *methods, int count,
 
 /* dx9.cpp: Direct3D 9 bridge to DXVK; returns 0 when DXVK cannot be loaded */
 /* Command line options (main.c). Zero means "not given". */
-struct options { int fullscreen, width, height, depth, reverb, opengl, fps; };   /* reverb: percent + 1, so 0 still means "not given" */
+struct options { int fullscreen, width, height, depth, reverb, opengl, fps, background; };   /* reverb: percent + 1, so 0 still means "not given" */
 extern struct options opt;
 void loader_state_path(char *out, size_t size, const char *name);
 uint32_t sync_process_handle(int pid, int native);

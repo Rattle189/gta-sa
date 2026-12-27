@@ -146,6 +146,8 @@ static void radio_trace(void)
 
 /* Test aid: SA_AUTOKEYS="5000:28,5500:13:2000" presses virtual key 0x28 five seconds after the
  * first message poll, then 0x13 (decimal key numbers, milliseconds). */
+static int in_background;                 /* -background and another window has the focus */
+static int keep_running(void) { static int v = -1; if (v < 0) v = opt.background || getenv("SA_BACKGROUND") != NULL; return v; }
 static void scripted_keys(void)
 {
     static const char *script; static int init; static uint64_t start; static uint32_t release_vk, release_at, ext, release_vk2;
@@ -160,6 +162,12 @@ static void scripted_keys(void)
     if (sscanf(script, "%u:%u:%u:%u", &at, &vk, &hold, &vk2) < 2) { script = NULL; return; }
     if (now - start < at) return;
     LOG("scripted key %u", vk);
+    if (vk == 1000 || vk == 1001) {          /* testing: pretend the window lost (1000) or regained (1001) the focus */
+        SDL_Event ev = { 0 }; ev.type = vk == 1000 ? SDL_EVENT_WINDOW_FOCUS_LOST : SDL_EVENT_WINDOW_FOCUS_GAINED;
+        ev.window.windowID = SDL_GetWindowID(win(h)->sdl); SDL_PushEvent(&ev);
+        script = strchr(script, ','); if (script) script++;
+        return;
+    }
     ext = ((vk >= 0x21 && vk <= 0x28) || vk == 0x2d || vk == 0x2e) ? 0x1000000 : 0;
     key_down[vk & 0xff] = 1;
     post(h, WM_KEYDOWN, vk, 1 | ext); release_vk = vk; release_at = now + hold;
@@ -183,13 +191,22 @@ static void pump_sdl(void)
             break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
             if ((h = hwnd_of(e.window.windowID))) {
-                post(h, WM_ACTIVATEAPP, 1, 0); post(h, WM_ACTIVATE, 1, 0); post(h, WM_SETFOCUS, 0, 0);
+                if (in_background) in_background = 0;       /* the game was never told it lost the focus */
+                else { post(h, WM_ACTIVATEAPP, 1, 0); post(h, WM_ACTIVATE, 1, 0); post(h, WM_SETFOCUS, 0, 0); }
                 if (!getenv("SA_NO_MOUSE_GRAB")) SDL_SetWindowRelativeMouseMode(win(h)->sdl, true);   /* the game draws its own pointer */
             }
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             if ((h = hwnd_of(e.window.windowID))) {
-                post(h, WM_KILLFOCUS, 0, 0); post(h, WM_ACTIVATE, 0, 0); post(h, WM_ACTIVATEAPP, 0, 0);
+                if (keep_running()) {
+                    /* -background: the game is not told, so it and its sound carry on. Let go of everything held
+                     * and keep input away from it until the focus is back. */
+                    in_background = 1;
+                    for (uint32_t vk = 8; vk < 256; vk++) if (key_down[vk]) { key_down[vk] = 0; post(h, WM_KEYUP, vk, 0xc0000001u); }
+                    memset(key_down, 0, sizeof key_down);
+                    mouse_dx = mouse_dy = mouse_dz = 0;
+                }
+                else { post(h, WM_KILLFOCUS, 0, 0); post(h, WM_ACTIVATE, 0, 0); post(h, WM_ACTIVATEAPP, 0, 0); }
                 SDL_SetWindowRelativeMouseMode(win(h)->sdl, false);
                 memset(mouse_buttons, 0, sizeof mouse_buttons);
             }
@@ -201,6 +218,7 @@ static void pump_sdl(void)
             }
             break;
         case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
+            if (in_background) break;
             if ((h = hwnd_of(e.key.windowID)) && vkey(e.key.key)) {
                 int down = e.type == SDL_EVENT_KEY_DOWN;
                 key_down[vkey(e.key.key) & 0xff] = (uint8_t)down;
@@ -209,17 +227,21 @@ static void pump_sdl(void)
             }
             break;
         case SDL_EVENT_TEXT_INPUT:
+            if (in_background) break;
             if ((h = hwnd_of(e.text.windowID)))
                 for (const char *c = e.text.text; *c; c++) if ((unsigned char)*c < 0x80) post(h, WM_CHAR, *c, 1);
             break;
         case SDL_EVENT_MOUSE_WHEEL:
+            if (in_background) break;
             mouse_dz += (int)(e.wheel.y * 120);
             break;
         case SDL_EVENT_MOUSE_MOTION:
+            if (in_background) break;
             mouse_dx += (int)e.motion.xrel; mouse_dy += (int)e.motion.yrel;
             if ((h = hwnd_of(e.motion.windowID))) post(h, WM_MOUSEMOVE, 0, (uint32_t)((int)e.motion.y << 16 | ((int)e.motion.x & 0xffff)));
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (in_background) break;
             if (e.button.button >= 1 && e.button.button <= 5) {
                 static const int di[6] = { 0, 0, 2, 1, 3, 4 };  /* SDL left, middle, right -> DirectInput 0, 2, 1 */
                 mouse_buttons[di[e.button.button]] = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? 0x80 : 0;

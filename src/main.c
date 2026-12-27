@@ -935,6 +935,8 @@ static void usage(const char *self, int code)
         "  --licenses           show the licences of the libraries packed into this program\n"
         "  -fullscreen          fill the screen without changing its mode (borderless; the default).\n"
         "                       The game's picture is stretched to the screen.\n"
+        "  -background          keep the game and its sound running while another window has focus;\n"
+        "                       keyboard and mouse do not reach the game meanwhile (SA_BACKGROUND=1 too)\n"
         "  -exclusive           fullscreen that switches the screen to the game's resolution, as old\n"
         "                       games did (on Wayland the desktop scales the picture instead)\n"
         "  -opengl              draw with the loader's own OpenGL 3.3 renderer instead of DXVK (unfinished;\n"
@@ -1001,6 +1003,7 @@ int main(int argc, char **argv)
         else if (!strcmp(o, "fullscreen") || !strcmp(o, "borderless")) opt.fullscreen = 1;
         else if (!strcmp(o, "exclusive")) opt.fullscreen = 2;
         else if (!strcmp(o, "windowed")) opt.fullscreen = 0;
+        else if (!strcmp(o, "background")) opt.background = 1;
         else if (!strcmp(o, "opengl")) opt.opengl = 1;
         else if (!strcmp(o, "vulkan")) opt.opengl = 0;
         else if (!strcmp(o, "fps")) opt.fps = number_arg(argc, argv, &i, argv[0]);
