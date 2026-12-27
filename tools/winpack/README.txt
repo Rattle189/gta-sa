@@ -13,6 +13,12 @@ safixes.log says.
 You need an ASI loader for part 1. If you play co-op or use CLEO or any other .asi mod, you already have one.
 
 
+Known clash: the CLEO script tramxtra.cs (tram extras; some mod packs ship it in the cleo folder). It hooks the
+game's code that picks a vehicle's extra parts with code kept in its own script memory, then ends itself, and the
+hooks stay behind pointing at memory that is free again. Alone the game often survives that; with co-op it crashes
+as soon as the first car is built after loading in. Leave that script out.
+
+
 1-fixes: safixes.asi and safixes.ini
 ------------------------------------
 Copy both to where your other .asi files are (the game's folder, or its "scripts" folder).
