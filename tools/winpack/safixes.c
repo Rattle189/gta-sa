@@ -102,6 +102,39 @@ static const struct { u32 at, was, now; const char *key, *what; } limits[] = {
      * game uses the nothing it got (seen: 0x5381a5, reading 0, while loading a streamed .ipl). */
     { 0x55105e, 13000, 40000, "Buildings", "buildings" },
 };
+/* The list of map pieces, objects and people whose models are drawn right now ("instances"): 1000 places, set up where streaming starts
+ * ("push 12000" bytes at 0x5b8e54, 12 a place, and the same 12000 in the loop that chains them at 0x5b8eaf). When it is full the game
+ * makes room by taking the model away from the piece that has had one longest, which is usually still in view and asks for it back:
+ * a dense map pack makes ground, walls and buildings vanish and return all the time. */
+#define DRAWN_HEAD 0x9654F0u                                 /* the list: first link here, last at +0xC; a link is { entity, previous, next } */
+static u32 drawn_room;
+static void raise_drawn(void)
+{
+    LINE(o);
+    drawn_room = 0;
+    int want = setting("limits", "DrawnAtOnce", 6000);
+    if (want > 0 && (want <= 1000 || want > 100000)) want = 6000;
+    if (want <= 0) s(&o, "limits: models drawn at once left alone (safixes.ini)");
+    else if (*AT(0x5b8e54) != 0x68 || rd32(0x5b8e55) != 12000 || *AT(0x5b8eaf) != 0xb9 || rd32(0x5b8eb0) != 12000)
+        s(&o, "limits: models drawn at once left alone: the game's own 1000 are not there (another mod changed it, or this is not 1.0 US)");
+    else {
+        u32 v = (u32)want * 12;
+        if (poke(0x5b8e55, &v, 4) && poke(0x5b8eb0, &v, 4)) { drawn_room = (u32)want; s(&o, "limits: models drawn at once raised from 1000 to "); n(&o, (u32)want); }
+        else s(&o, "limits: models drawn at once NOT changed: Windows refused the write");
+    }
+    SAY(o);
+}
+static void drawn_tick(void)                                 /* says once when the game's own 1000 would have been full */
+{
+    static u32 last_ms, told;
+    u32 now = GetTickCount(), count = 0;
+    if (told || now - last_ms < 2000) return;
+    last_ms = now;
+    for (u32 at = rd32(DRAWN_HEAD + 8); at >= 0x10000 && at != DRAWN_HEAD + 0xC && count <= drawn_room; at = rd32(at + 8)) count++;
+    if (count < 1000) return;
+    told = 1;
+    LINE(o); s(&o, "limits: models drawn at once: "); n(&o, count); s(&o, " in use, the game's own 1000 would be full. Without the raise, map pieces would vanish and return here"); SAY(o);
+}
 static void raise_limits(void)
 {
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) {
@@ -497,6 +530,7 @@ static void __cdecl hud_hook(void)
     if (!reported) { reported = 1; report_in_force(); }
     if (traffic_on) traffic_tick();
     if (guard_on) streaming_guard();
+    if (drawn_room) drawn_tick();
 }
 static void take_hud_call(u32 exe, u32 exe_end)
 {
@@ -507,7 +541,7 @@ static void take_hud_call(u32 exe, u32 exe_end)
     guard_on = guard_free_mb > 0;
     if (!traffic_on) say("traffic: variety off (safixes.ini)", 0);
     if (!guard_on) say("streaming: low-space watch off (safixes.ini)", 0);
-    if (!traffic_on && !guard_on) return;
+    if (!traffic_on && !guard_on && !drawn_room) return;
     /* The call must be there, going to CHud::Draw or to another plugin that took it first (which is then called in turn). */
     u32 target = HUD_CALL + 5 + rd32(HUD_CALL + 1);
     u32 rel = (u32)(uptr)hud_hook - (HUD_CALL + 5);
@@ -684,7 +718,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 9: who changed the code a crash went through)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 10: models drawn at once)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
@@ -707,6 +741,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
     }
     record_crashes();
     raise_limits();
+    raise_drawn();
     widen_stores(exe_end);
     raise_references();
     raise_streaming();

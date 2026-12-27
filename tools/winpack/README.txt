@@ -24,6 +24,9 @@ What it does, each with its own line in safixes.ini:
   - More room for the object types that map files define (plain 14000 to 30000, animated 92 to 500, timed 169 to 1000, breakable 70 to
     300, weapon models 51 to 200). A map mod that defines one too many crashes the game while it starts, at
     gta_sa.exe+0xc675a for animated objects. This is what Open Limit Adjuster was needed for in such packs.
+  - More models drawn at once, 1000 to 6000, and more buildings, 13000 to 40000. With a dense map pack the game's
+    own 1000 fill up and it keeps taking the model away from something still in view: ground, walls and buildings
+    vanish and come back all the time.
   - More streaming memory (models and textures kept loaded): 256 MB instead of 50 with the usual 2 GB of address
     space, 512 MB once the exe has 4 GB (part 2). Fewer missing textures and "black" walls with texture mods.
     Every megabyte of it costs about three of address space on Windows, so it also watches what is free and pulls
