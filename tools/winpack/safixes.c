@@ -97,6 +97,9 @@ static const struct { u32 at, was, now; const char *key, *what; } limits[] = {
     { 0x550fb9, 500, 2000, "EntryInfo", "entry info" },
     { 0x551096, 350, 700, "Objects", "objects" },
     { 0x5510ce, 2500, 5000, "Dummies", "dummies" },
+    /* One for every building a map file places. A map pack that places more gets no building from the full pool, and the
+     * game uses the nothing it got (seen: 0x5381a5, reading 0, while loading a streamed .ipl). */
+    { 0x55105e, 13000, 40000, "Buildings", "buildings" },
 };
 static void raise_limits(void)
 {
@@ -596,7 +599,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 6: plain object types too)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 7: buildings)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
