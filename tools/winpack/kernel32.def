@@ -14,5 +14,6 @@ FlushInstructionCache@12
 CreateFileA@28
 SetFilePointer@16
 WriteFile@20
+ReadFile@20
 CloseHandle@4
 GetCurrentThreadId@0

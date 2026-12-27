@@ -33,6 +33,7 @@ IMP(int) FlushInstructionCache(u32, const void *, u32);
 IMP(u32) CreateFileA(const char *, u32, u32, void *, u32, u32, u32);
 IMP(u32) SetFilePointer(u32, int, int *, u32);
 IMP(int) WriteFile(u32, const void *, u32, u32 *, void *);
+IMP(int) ReadFile(u32, void *, u32, u32 *, void *);
 IMP(int) CloseHandle(u32);
 
 void *memset(void *d, int c, uptr n) { volatile u8 *p = d; while (n--) *p++ = (u8)c; return d; }
@@ -543,6 +544,57 @@ static int where(struct out *o, u32 addr)                    /* "module+0xoffset
     return (m[5] & 0xF0) != 0;                               /* one of the execute protections */
 }
 static int crash_seen;
+
+/* What the game's code and tables look like now against gta_sa.exe on disk: a difference is a mod's (or this plugin's) change, and a jump or
+ * call in it names the module it leads to. Asked only for the stretch a crash went through, so the list stays short. */
+static u8 disk_head[0x400], disk_part[0x200];
+static u32 disk_file, disk_lines;
+static int disk_read(u32 off, void *to, u32 len) { u32 got = 0; SetFilePointer(disk_file, (int)off, 0, 0); return ReadFile(disk_file, to, len, &got, 0) && got == len; }
+static int disk_open(void)
+{
+    static char path[300];
+    u32 len = GetModuleFileNameA(0x400000, path, sizeof path - 1);
+    if (!len || len >= sizeof path - 1) return 0;
+    path[len] = 0;
+    disk_file = CreateFileA(path, 0x80000000u, 3, 0, 3, 0x80, 0);
+    if (!disk_file || disk_file == 0xffffffffu) { disk_file = 0; return 0; }
+    if (!disk_read(0, disk_head, sizeof disk_head)) { CloseHandle(disk_file); disk_file = 0; return 0; }
+    return 1;
+}
+static u32 disk_offset(u32 va, u32 len)                      /* where the file keeps these bytes of the loaded game; 0 when it does not */
+{
+    u32 pe; memcpy(&pe, disk_head + 0x3c, 4);
+    if (pe > sizeof disk_head - 0x100) return 0;
+    u32 count = disk_head[pe + 6], at = pe + 24 + (disk_head[pe + 20] | disk_head[pe + 21] << 8);
+    for (u32 i = 0; i < count && at + 40 <= sizeof disk_head; i++, at += 40) {
+        u32 rva, raw_size, raw; memcpy(&rva, disk_head + at + 12, 4); memcpy(&raw_size, disk_head + at + 16, 4); memcpy(&raw, disk_head + at + 20, 4);
+        if (va - 0x400000 >= rva && va - 0x400000 + len <= rva + raw_size) return raw + (va - 0x400000 - rva);
+    }
+    return 0;
+}
+static void disk_compare(u32 va, u32 len)
+{
+    while (len && disk_file && disk_lines < 14) {
+        u32 cnt = len < sizeof disk_part ? len : sizeof disk_part, off = disk_offset(va, cnt);
+        if (!off || !disk_read(off, disk_part, cnt)) return;
+        const u8 *now = AT(va);
+        for (u32 i = 0; i < cnt && disk_lines < 14; i++) {
+            if (now[i] == disk_part[i]) continue;
+            u32 end = i + 1, last = i;                           /* one change: differing bytes no more than three equal ones apart */
+            for (; end < cnt && end - last <= 3; end++) if (now[end] != disk_part[end]) last = end;
+            u32 size = last - i + 1, op = i;
+            if (i && (now[i - 1] == 0xe8 || now[i - 1] == 0xe9) && now[i] != 0xe8 && now[i] != 0xe9) op = i - 1;   /* only the target was changed */
+            LINE(o); s(&o, "CRASH: the game at "); hex(&o, va + i); s(&o, " is not what gta_sa.exe holds ("); n(&o, size); s(&o, " bytes):");
+            for (u32 k = 0; k < size && k < 8; k++) { static const char d[] = "0123456789abcdef"; char t[4] = { ' ', d[now[i + k] >> 4], d[now[i + k] & 15], 0 }; s(&o, t); }
+            if ((now[op] == 0xe8 || now[op] == 0xe9) && op + 5 <= cnt) { u32 rel; memcpy(&rel, now + op + 1, 4); s(&o, now[op] == 0xe8 ? ", a call to " : ", a jump to "); where(&o, va + op + 5 + rel); }
+            else if (size <= 4 && !((va + i) & 3) && i + 4 <= cnt) { u32 v; memcpy(&v, now + (i & ~3u), 4); s(&o, ", as an address: "); where(&o, v); }
+            SAY(o); disk_lines++;
+            i = last;
+        }
+        va += cnt; len -= cnt;
+    }
+}
+static u32 near[3], model_table;
 static int __stdcall on_fault(u32 **info)
 {
     const u32 *rec = info[0], *ctx = info[1];
@@ -562,12 +614,14 @@ static int __stdcall on_fault(u32 **info)
         s(&o, " esi "); hex(&o, REG(0xA0)); s(&o, " edi "); hex(&o, REG(0x9C)); s(&o, " ebp "); hex(&o, REG(0xB4)); s(&o, " esp "); hex(&o, REG(0xC4)); SAY(o); }
     {   /* the trail: every word on the stack that points into a module's code, nearest first. Some are stale leftovers, most are the callers. */
         u32 sp = REG(0xC4) & ~3u, m[7], found = 0;
+        near[0] = near[1] = near[2] = 0;
         if (VirtualQuery(AT(sp), m, 28) >= 28 && m[4] == 0x1000 && !(m[5] & 0x101)) {
             u32 end = m[0] + m[3]; if (end - sp > 4096 * 4) end = sp + 4096 * 4;
             LINE(o); s(&o, "CRASH: called from");
             for (u32 at = sp; at + 4 <= end && found < 14 && o.p + 48 < o.end; at += 4) {
                 u32 v = rd32(at), q[7];
                 if (v < 0x10000 || VirtualQuery(AT(v), q, 28) < 28 || q[4] != 0x1000 || q[6] != 0x1000000 || !(q[5] & 0xF0)) continue;
+                if (found < 3 && v >= 0x401000 && v < exe_top) near[found] = v;
                 s(&o, found++ ? ", " : " "); where(&o, v);
             }
             if (found) SAY(o);
@@ -582,16 +636,27 @@ static int __stdcall on_fault(u32 **info)
         }
     }
     {   /* a register that holds a model's record: say which model, and whether its data is in memory (a model used before it is loaded is a classic) */
-        static const u16 regs[] = { 0xA4, 0xA0, 0xAC, 0xB4, 0x9C, 0xB0 }; u32 told_rec = 0;
+        static const u16 regs[] = { 0xA4, 0xA0, 0xAC, 0xB4, 0x9C, 0xB0 }; u32 told_rec = 0; model_table = 0;
         for (u32 r = 0; r < 6; r++) {
             u32 v = REG(regs[r]); if (v < 0x10000 || v == told_rec) continue;
             for (u32 id = 0; id < 20000; id++) if (rd32(0xA9B0C8 + id * 4) == v) {
                 u32 q[7]; told_rec = v;
                 if (VirtualQuery(AT(v), q, 28) < 28 || q[4] != 0x1000 || (q[5] & 0x101)) break;
                 LINE(o); s(&o, "CRASH: a register holds the record of model "); n(&o, id); s(&o, "; its data in memory: "); s(&o, rd32(v + 0x1C) ? "yes" : "NO (nothing loaded for it)");
-                s(&o, ", load state "); n(&o, *(const u8 *)AT(0x8E4CC0 + id * 20 + 0x10)); s(&o, " (1 is loaded)"); SAY(o); break;
+                s(&o, ", load state "); n(&o, *(const u8 *)AT(0x8E4CC0 + id * 20 + 0x10)); s(&o, " (1 is loaded)"); SAY(o);
+                model_table = rd32(v); break;
             }
         }
+    }
+    if (crash_seen <= 3 && disk_open()) {                     /* which mods changed the code this went through */
+        disk_lines = 0;
+        if (model_table) {
+            if (model_table < 0x401000 || model_table >= exe_top || !disk_offset(model_table, 64)) { LINE(o); s(&o, "CRASH: that model's record has a table of routines that is not the game's: "); where(&o, model_table); SAY(o); }
+            else { disk_compare(model_table, 64); disk_compare(0x4C4000, 0x6000); }   /* the table, then all the code that handles model records */
+        }
+        for (u32 i = 0; i < 3; i++) if (near[i] >= 0x401100) disk_compare(near[i] - 0x100, 0x200);
+        { LINE(o); s(&o, "CRASH: "); n(&o, disk_lines); s(&o, disk_lines >= 14 ? " or more changes" : disk_lines == 1 ? " change" : " changes"); s(&o, " found in the game's code around this, against gta_sa.exe on disk"); SAY(o); }
+        CloseHandle(disk_file); disk_file = 0;
     }
 #undef REG
     say("CRASH: passed on unchanged. If nothing follows, that was the end; lines after this mean something caught it and the game went on.", 0);
@@ -619,7 +684,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 8: more in a crash record)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 9: who changed the code a crash went through)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
