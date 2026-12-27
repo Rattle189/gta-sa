@@ -34,7 +34,10 @@ another version of the game has something else, that place is left alone and saf
 limit adjuster keeps a pool, set that pool to 0 in safixes.ini.
 
 After a start, read safixes.log beside the plugin. It lists every change, and its second line says how much address
-space the game has and whether the large-address flag is set.
+space the game has and whether the large-address flag is set. Once the game is in the world it adds "in force" lines:
+the pool sizes and the streaming limit the game really runs with. If those are not this plugin's numbers, another mod
+changed them afterwards. If another mod sets the streaming memory, lower it there: with Direct3D 9, more than about
+1024 MB does not fit in 4 GB. The low-space watch still guards that mod's limit.
 
 If the game does not start with it: take safixes.asi out again, and send us safixes.log.
 

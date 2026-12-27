@@ -43,7 +43,7 @@ u32 VirtualQuery(const void *at, void *out, u32 size)
     u32 a = (u32)(uptr)at, *m = out, top = (u32)(((unsigned long long)top_mb << 20) - 0x10000), piece = fake_block_mb << 20, period = piece + 0x10000;
     u32 start = top - (fake_free_mb / fake_block_mb) * period;
     (void)size; memset(m, 0, 28);
-    if (a < start) { m[3] = start - a; m[4] = 0x1000; }
+    if (a < start) { m[3] = start - a; m[4] = 0x1000; m[5] = 4; }
     else if (a < top) { u32 in = (a - start) % period; if (in < piece) { m[3] = piece - in; m[4] = 0x10000; } else { m[3] = period - in; m[4] = 0x1000; } }
     return 28;
 }
@@ -76,7 +76,7 @@ static void fresh_game(int flag)
     W(0x4eb9d9, 0xa0,0x49,0xcb,0xb7,0x00, 0x84,0xc0, 0x75,0x19, 0xa0,0x48,0xcb,0xb7,0x00, 0x84,0xc0, 0x75,0x10);
     W(0x4e82a4, 0x8a,0x15,0x49,0xcb,0xb7,0x00, 0x84,0xd2, 0x75,0x13, 0x8a,0x15,0x48,0xcb,0xb7,0x00, 0x84,0xd2, 0x75,0x09);
     W(HUD_CALL, 0xE8); w32(HUD_CALL + 1, HUD_DRAW - (HUD_CALL + 5));
-    w32(0xB74494, 0); memset(AT(0xA9B0C8), 0, 4 * 700);
+    memset(AT(0xB74480), 0, 0x48); memset(AT(0xA9B0C8), 0, 4 * 700);
     n_over = 0; as_loader = 0; top_mb = 2048; hud_draw_before = 0; stream_set = 0; fake_free_mb = 1500; fake_block_mb = 500; w32(STREAM_LIMIT, 0); w32(STREAM_USED, 0);
 }
 static void set(const char *key, int value) { overrides[n_over].key = key; overrides[n_over++].value = value; }
@@ -123,7 +123,7 @@ int main(void)
         w32(0xB74494, POOL); w32(POOL, OBJ); w32(POOL + 4, FLAGS); w32(POOL + 8, 20);
         memset(AT(FLAGS), 0x80, 20);
         for (int k = 0; k < 4; k++) { *AT(FLAGS + k) = 1; *(u16 *)AT(OBJ + k * 2584 + 0x22) = (u16)(k < 3 ? 400 : 401); }
-        for (int i = 0; i < 4; i++) { w32(0xA9B0C8 + 4 * (400 + i), MODELS + 0x100 * i); *(short *)AT(MODELS + 0x100 * i + 0x52) = (short)(i == 3 ? 0 : 10); }
+        for (int i = 0; i < 4; i++) { w32(0xA9B0C8 + 4 * (400 + i), MODELS + 0x100 * i); *(short *)AT(MODELS + 0x100 * i + 0x52) = (short)(i == 3 ? 0 : 10); w32(MODELS + 0x100 * i, 0x85C5C8); }
         tick = 5000; traffic_tick();
         check(*(short *)AT(MODELS + 0x52) == 4 && *(short *)AT(MODELS + 0x152) == 10 && *(short *)AT(MODELS + 0x252) == 40 && *(short *)AT(MODELS + 0x352) == 0, "traffic weights");
         *AT(FLAGS) = 0x80; *AT(FLAGS + 1) = 0x80; *AT(FLAGS + 2) = 0x80;
@@ -143,11 +143,14 @@ int main(void)
         tick = 18000; streaming_guard(); check(rd32(STREAM_LIMIT) == 96u << 20, "watch: stays there while low");
         fake_free_mb = 920; fake_block_mb = 40; tick = 21000; streaming_guard(); check(rd32(STREAM_LIMIT) == 96u << 20, "watch: a small largest piece counts as low");
         fake_free_mb = 1000; fake_block_mb = 500; tick = 24000; streaming_guard(); check(rd32(STREAM_LIMIT) == 112u << 20, "watch: creeps back up when plenty is free");
-        w32(STREAM_LIMIT, 508u << 20); tick = 27000; streaming_guard(); check(rd32(STREAM_LIMIT) == 512u << 20, "watch: back up to what was set and no further");
-        tick = 30000; streaming_guard(); check(rd32(STREAM_LIMIT) == 512u << 20, "watch: stops at what was set");
+        for (int i = 0; i < 30; i++) { tick += 3000; streaming_guard(); }
+        check(rd32(STREAM_LIMIT) == 512u << 20, "watch: back up to what was set and no further");
         check(strstr(logged, "limit lowered from 512 to 437 MB") != 0, "watch: reports");
-        w32(STREAM_LIMIT, 900u << 20); fake_free_mb = 100; tick = 33000; streaming_guard(); tick = 36000; streaming_guard();
-        check(rd32(STREAM_LIMIT) == 900u << 20 && strstr(logged, "watch has stopped") != 0, "watch: a limit someone else raised is left alone");
+        /* another mod writes its own limit: that becomes the ceiling, and it is guarded all the same */
+        w32(STREAM_LIMIT, 1535u << 20); w32(STREAM_USED, 1529u << 20); tick += 3000; streaming_guard(); check(rd32(STREAM_LIMIT) == 1535u << 20, "watch: another mod's limit kept while there is room");
+        fake_free_mb = 300; fake_block_mb = 150; tick += 3000; streaming_guard(); check(rd32(STREAM_LIMIT) == (1529u << 20) - (1529u << 20) / 8, "watch: another mod's limit lowered when room runs out");
+        fake_free_mb = 1000; fake_block_mb = 500; for (int i = 0; i < 30; i++) { tick += 3000; streaming_guard(); }
+        check(rd32(STREAM_LIMIT) == 1535u << 20, "watch: and let back up to that mod's number");
         printf("%s", strstr(logged, "streaming: address"));
     }
     check(strstr(logged, "4096 MB; large-address flag in the exe: set") != 0, "address space line");
@@ -181,7 +184,7 @@ int main(void)
 
     fresh_game(0);
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) set(limits[i].key, 0);
-    set("VehicleStructures", 0); set("EntityReferences", 0); set("MemoryMB", 0); set("MenuCountsAsPause", 0); set("Variety", 0);
+    set("VehicleStructures", 0); set("EntityReferences", 0); set("MemoryMB", 0); set("MenuCountsAsPause", 0); set("Variety", 0); set("LowSpaceFreeMB", 0);
     {   static u8 before[0x900000]; memcpy(before, AT(0x400000), sizeof before);
         run("everything switched off in safixes.ini");
         check(!memcmp(before, AT(0x400000), sizeof before), "nothing changed when everything is off");
@@ -192,6 +195,18 @@ int main(void)
 
     fresh_game(0); set("Tasks", 3000); set("Links", 5); set("EntityReferences", 50000); set("VehicleStructures", 90); set("Write", 0); logged[0] = 0; run("own numbers, no log");
     check(rd32(0x55113f) == 3000 && rd32(0x550f46) == 100000 && rd32(0x5719bb) == 50000 && AT(0x5b8fe3)[1] == 90 && !logged[0], "numbers from safixes.ini; a number below the game's own falls back to ours; no log");
+
+    /* the first HUD draw: what is in force, and a model table that is not the game's own */
+    fresh_game(1); top_mb = 4096; run("4 GB, then the first HUD draw");
+    {   enum { POOL = 0x900000, MODELS = 0xA10000 };
+        w32(0xB744A8, POOL); w32(POOL + 8, 50000); w32(STREAM_LIMIT, 1535u << 20);
+        w32(0x5719bb, 60000);                                /* another mod changed the count after us */
+        report_in_force(); printf("%s", strstr(logged, "in force"));
+        check(strstr(logged, "tasks 50000") != 0 && strstr(logged, "1535 MB (changed by another mod") != 0 && strstr(logged, "That mix can crash") != 0, "report: another mod's numbers and the mixed reference routine");
+        w32(0xA9B0C8 + 4 * 400, MODELS); w32(MODELS, 0x85C5C8); *(short *)AT(MODELS + 0x52) = 10;
+        w32(0xA9B0C8 + 4 * 401, MODELS + 0x100); w32(MODELS + 0x100, 0x12345678); *(short *)AT(MODELS + 0x152) = 10;
+        w32(0xB74494, 0); traffic_told = 0; tick = 900000; traffic_tick(); tick += 2000; traffic_tick();
+        check(*(short *)AT(MODELS + 0x52) == 10 && strstr(logged, "vehicle model table is not as 1.0 US has it") != 0, "traffic: a foreign model table is not written to"); }
 
     printf("\n%d checks, %d failed\n", checks, fails);
     return fails != 0;

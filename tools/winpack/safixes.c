@@ -130,6 +130,7 @@ static void raise_limits(void)
  * "mov eax, table / mov [free], eax / mov edx, 3000 / ... / mov [last record], 0". When the list runs dry a pointer
  * to an entity goes unrecorded and dangles once the entity is deleted, which crashes later in whatever still uses
  * it. The routine is pointed at a larger table of our own. */
+static u32 references_table, references_count;                /* what the routine was pointed at, when we did it */
 static void raise_references(void)
 {
     LINE(o);
@@ -143,7 +144,7 @@ static void raise_references(void)
     u32 count = (u32)want, table = VirtualAlloc(0, count * 8, 0x3000, 4);      /* MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE: zeroed */
     if (!table) { say("limits: entity reference records NOT raised: no memory for the table", 0); return; }
     u32 last = table + 8 * (count - 1);
-    if (poke(0x5719b0 + 1, &table, 4) && poke(0x5719b0 + 11, &count, 4) && poke(0x5719b0 + 35, &last, 4)) { s(&o, "limits: entity reference records raised from 3000 to "); n(&o, count); }
+    if (poke(0x5719b0 + 1, &table, 4) && poke(0x5719b0 + 11, &count, 4) && poke(0x5719b0 + 35, &last, 4)) { references_table = table; references_count = count; s(&o, "limits: entity reference records raised from 3000 to "); n(&o, count); }
     else s(&o, "limits: entity reference records NOT fully changed: Windows refused a write");
     SAY(o);
 }
@@ -160,6 +161,7 @@ static void raise_references(void)
  * on what is left (below). */
 static u32 address_space_mb, address_top;
 static u32 stream_set;                                       /* bytes we gave the game; 0 when the limit is not ours */
+static u32 exe_top;                                          /* end of the game's image in memory */
 #define STREAM_USED  0x8E4CB4u
 #define STREAM_LIMIT 0x8A5A80u
 static void raise_streaming(void)
@@ -170,6 +172,10 @@ static void raise_streaming(void)
     if (want > 0 && want < 50) want = 50;
     if (want > 3840) want = 3840;
     u32 mb = want > 0 ? (u32)want : address_space_mb >= 3800 ? 512 : address_space_mb >= 2900 ? 384 : 256;
+    const u8 *q = AT(0x5b8e64);
+    if (q[0] != 0xc7 || q[1] != 0x05 || rd32(0x5b8e64 + 2) != 0x8A5A80 || rd32(0x5b8e64 + 6) != 0x3200000) {
+        say("streaming: memory left alone: the game's own 50 MB is not there (another mod sets it, or this is not 1.0 US); MemoryMB in safixes.ini has no effect", 0); return;
+    }
     if (want > 0 && mb > address_space_mb / 3) {             /* it cannot fit: the game would load until Windows has no room left, and the watch below sleeps while a game loads */
         LINE(w); s(&w, "streaming: "); n(&w, mb); s(&w, " MB asked for, cut to "); n(&w, address_space_mb / 3); s(&w, ": with "); n(&w, address_space_mb);
         s(&w, " MB of address space and each MB costing two to three with Direct3D 9, more cannot fit"); SAY(w);
@@ -177,10 +183,6 @@ static void raise_streaming(void)
     } else if (want > 0 && mb > address_space_mb / 6) {
         LINE(w); s(&w, "streaming: WARNING: "); n(&w, mb); s(&w, " MB asked for with "); n(&w, address_space_mb);
         s(&w, " MB of address space. Each MB costs two to three with Direct3D 9, so the game can run out of room before it gets there"); SAY(w);
-    }
-    const u8 *q = AT(0x5b8e64);
-    if (q[0] != 0xc7 || q[1] != 0x05 || rd32(0x5b8e64 + 2) != 0x8A5A80 || rd32(0x5b8e64 + 6) != 0x3200000) {
-        say("streaming: memory left alone: the game's own 50 MB is not there (another mod changed it, or this is not 1.0 US)", 0); return;
     }
     /* Seven places compare the bytes in use with a target as signed numbers ("cmp eax, reg / jl" after reading
      * 0x8E4CB4), which goes wrong from 2048 MiB on: a target of 2 GiB or more counts as negative, so the clean-up
@@ -249,12 +251,30 @@ static void radio_menu_guard(void)
 #define HUD_CALL 0x53E4FFu                                   /* the call to CHud::Draw in the 2D pass */
 #define HUD_DRAW 0x58FAE0u
 static void (__cdecl *hud_draw_before)(void);
+static int traffic_told, traffic_bad;
 static void traffic_tick(void)
 {
-    static short orig[212]; static u8 have[212]; static u32 last_ms; static int told;
+    static short orig[212]; static u8 have[212]; static u32 last_ms;
     u32 now = GetTickCount();
-    if (now - last_ms < 1000) return;
+    if (traffic_bad || now - last_ms < 1000) return;
     last_ms = now;
+    if (!traffic_told) {
+        /* Before the first write: is the model table the game's own? A limit adjuster may have moved it and left this
+         * one stale. Every vehicle model must be an object of one class (same first word, a table inside the exe) in
+         * memory that can be written. Otherwise nothing is touched, now or later. */
+        u32 cls = 0, seen = 0, m[7];
+        for (u32 i = 0; i < 212 && !traffic_bad; i++) {
+            u32 model = rd32(0xA9B0C8 + 4 * (400 + i));
+            if (!model) continue;
+            if (model < 0x10000 || VirtualQuery(AT(model), m, 28) < 28 || m[4] != 0x1000 || !(m[5] & 0xCC) || (m[5] & 0x100)) { traffic_bad = 1; break; }
+            u32 c = rd32(model);
+            if (!cls) cls = c;
+            if (c != cls || c < 0x401000 || c >= exe_top) traffic_bad = 1;
+            seen++;
+        }
+        if (traffic_bad) { say("traffic: variety off: the game's vehicle model table is not as 1.0 US has it (a limit adjuster may have moved it); nothing was touched", 0); return; }
+        if (!seen) return;                                   /* nothing loaded yet: look again next second */
+    }
     u32 pool = rd32(0xB74494);                               /* vehicle pool: { objects, flags, size }, 2584 bytes each, model at +0x22 */
     if (pool < 0x10000) return;
     u32 objects = rd32(pool), flags = rd32(pool + 4), size = rd32(pool + 8);
@@ -274,14 +294,16 @@ static void traffic_tick(void)
         int w = orig[i] * 4 / (1 + 3 * count[i]);            /* none on the road: 4x; one: 1x; two: about half; ... */
         *freq = (short)(w < 1 ? 1 : w);
     }
-    if (!told) { told = 1; say("traffic: variety is running (first pass over the cars on the road done)", 0); }
+    if (!traffic_told) { traffic_told = 1; say("traffic: variety is running (first pass over the cars on the road done)", 0); }
 }
 
 /* ---- streaming memory when the address space runs low --------------------------------------------
  * The limit above is a guess at what fits. Every two seconds this adds up what is still free in the address space.
  * When little is left, or no large piece is, the game's limit is pulled below what it has loaded, so that it throws
  * models and textures out as it loads the next ones; when plenty is free again the limit creeps back up to what was
- * set. It only ever touches a limit this plugin set, and it cannot give back room that something else holds. */
+ * set. It does this for whatever limit is in force, this plugin's or another mod's: with 87% of the address space
+ * gone under another mod's 1535 MB there is nothing else between the game and the wall. It cannot give back room that
+ * something else holds, and it sleeps while the HUD is not drawn (loading screens, menus). */
 static int guard_free_mb = 400, guard_block_mb = 64;
 static void address_space_free(u32 *free_mb, u32 *largest_mb)
 {
@@ -295,12 +317,13 @@ static void address_space_free(u32 *free_mb, u32 *largest_mb)
 }
 static void streaming_guard(void)
 {
-    static u32 last_ms, told;
+    static u32 last_ms, told, ours, ceiling;                 /* ours: the last limit this watch wrote; ceiling: the limit as set by whoever owns it */
     u32 now = GetTickCount(), free_mb, largest_mb, limit, used;
-    if (!stream_set || now - last_ms < 2000) return;
+    if (now - last_ms < 2000) return;
     last_ms = now;
     memcpy(&limit, AT(STREAM_LIMIT), 4); memcpy(&used, AT(STREAM_USED), 4);
-    if (limit > stream_set) { stream_set = 0; say("streaming: something else raised the limit; the low-space watch has stopped", 0); return; }
+    if (!limit) return;
+    if (limit != ours) ceiling = limit;                      /* set by the game's start, by us there, or by another mod since we last looked */
     address_space_free(&free_mb, &largest_mb);
     u32 to = limit;
     if (free_mb < (u32)guard_free_mb || largest_mb < (u32)guard_block_mb) {
@@ -308,11 +331,12 @@ static void streaming_guard(void)
         to = base - base / 8;
         if (to < (96u << 20)) to = 96u << 20;
         if (to > limit) to = limit;
-    } else if (limit < stream_set && free_mb > (u32)guard_free_mb * 2 && largest_mb > (u32)guard_block_mb * 2) {
-        to = limit + (16u << 20) > stream_set ? stream_set : limit + (16u << 20);
+    } else if (limit < ceiling && free_mb > (u32)guard_free_mb * 2 && largest_mb > (u32)guard_block_mb * 2) {
+        to = limit + (16u << 20) > ceiling ? ceiling : limit + (16u << 20);
     }
     if (to == limit) return;
     memcpy(AT(STREAM_LIMIT), &to, 4);
+    ours = to;
     if (to < limit && told < 40) {
         told++;
         LINE(o); s(&o, "streaming: address space low ("); n(&o, free_mb); s(&o, " MB free, largest piece "); n(&o, largest_mb);
@@ -322,17 +346,61 @@ static void streaming_guard(void)
     }
 }
 
+/* ---- what is in force --------------------------------------------------------------------------
+ * Written once, when the game first draws its HUD: the sizes the game really made its pools with and its streaming
+ * limit. Where another mod changed a number after this plugin did, this is where it shows. */
+static void report_in_force(void)
+{
+    static const struct { u32 at; const char *name; } pools[] = {
+        { 0xB74490, "peds" }, { 0xB74494, "vehicles" }, { 0xB74498, "buildings" }, { 0xB7449C, "objects" }, { 0xB744A0, "dummies" }, { 0xB744A4, "collision models" },
+        { 0xB744A8, "tasks" }, { 0xB744AC, "events" }, { 0xB7448C, "entry info" }, { 0xB74484, "links" }, { 0xB74488, "double links" } };
+    {
+        int any = 0;
+        LINE(o); s(&o, "in force: pools:");
+        for (u32 i = 0; i < sizeof pools / sizeof pools[0]; i++) {
+            u32 p = rd32(pools[i].at);
+            if (p < 0x10000) continue;
+            s(&o, any++ ? ", " : " "); s(&o, pools[i].name); s(&o, " "); n(&o, rd32(p + 8));
+        }
+        SAY(o);
+    }
+    {
+        u32 limit = rd32(STREAM_LIMIT);
+        LINE(o); s(&o, "in force: streaming memory "); n(&o, limit >> 20); s(&o, " MB");
+        s(&o, stream_set && limit == stream_set ? " (ours)" : stream_set ? " (changed by another mod after this plugin set it)" : " (not set by this plugin)");
+        SAY(o);
+    }
+    if (references_table) {
+        /* The routine was pointed at our table. If its three numbers no longer agree, another mod changed some of them afterwards. */
+        u32 table = rd32(0x5719b0 + 1), count = rd32(0x5719b0 + 11), last = rd32(0x5719b0 + 35);
+        LINE(o);
+        if (table == references_table && count == references_count && last == table + 8 * (count - 1)) { s(&o, "in force: entity reference records "); n(&o, count); s(&o, " (ours)"); }
+        else if (table == references_table || last == references_table + 8 * (references_count - 1)) {
+            s(&o, "in force: WARNING: another mod changed the entity reference routine after this plugin (records "); n(&o, count);
+            s(&o, ") but it still uses this plugin's table. That mix can crash the game: set EntityReferences = 0 in safixes.ini");
+        } else { s(&o, "in force: entity reference records "); n(&o, count); s(&o, " (another mod's; this plugin's table is unused)"); }
+        SAY(o);
+    }
+}
+
 static int traffic_on, guard_on;
-static void __cdecl hud_hook(void) { hud_draw_before(); if (traffic_on) traffic_tick(); if (guard_on) streaming_guard(); }
+static void __cdecl hud_hook(void)
+{
+    static int reported;
+    hud_draw_before();
+    if (!reported) { reported = 1; report_in_force(); }
+    if (traffic_on) traffic_tick();
+    if (guard_on) streaming_guard();
+}
 static void take_hud_call(u32 exe, u32 exe_end)
 {
     traffic_on = setting("traffic", "Variety", 1) != 0;
     guard_free_mb = setting("streaming", "LowSpaceFreeMB", 400);
     if (guard_free_mb > 0 && guard_free_mb < 100) guard_free_mb = 100;
     if (guard_free_mb > 2000) guard_free_mb = 2000;
-    guard_on = stream_set && guard_free_mb > 0;
+    guard_on = guard_free_mb > 0;
     if (!traffic_on) say("traffic: variety off (safixes.ini)", 0);
-    if (stream_set && !guard_on) say("streaming: low-space watch off (safixes.ini)", 0);
+    if (!guard_on) say("streaming: low-space watch off (safixes.ini)", 0);
     if (!traffic_on && !guard_on) return;
     /* The call must be there, going to CHud::Draw or to another plugin that took it first (which is then called in turn). */
     u32 target = HUD_CALL + 5 + rd32(HUD_CALL + 1);
@@ -368,6 +436,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         say("this is not San Andreas 1.0 (wrong place or size in memory); nothing was changed", 0); return 1;
     }
     u32 pe = exe + rd32(exe + 0x3c), exe_end = exe + rd32(pe + 0x50);
+    exe_top = exe_end;
     if (GetProcAddress(GetModuleHandleA("kernel32.dll"), "sa_loader_memstats")) {
         say("this is gta_sa-linux, which does all of this itself; nothing was changed. The plugin is for Windows.", 0); return 1;
     }
