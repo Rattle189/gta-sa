@@ -179,6 +179,9 @@ static void pump_sdl(void)
 {
     SDL_Event e;
     scripted_keys();
+    if (in_background && !getenv("SA_AUTOKEYS"))       /* never stay deaf if the "focus is back" event went missing */
+        for (int i = 0; i < 8; i++)
+            if (windows[i].used && windows[i].sdl && (SDL_GetWindowFlags(windows[i].sdl) & SDL_WINDOW_INPUT_FOCUS)) { in_background = 0; LOG("window: has the focus again"); break; }
     radio_trace();
     while (SDL_PollEvent(&e)) {
         uint32_t h;
@@ -190,6 +193,7 @@ static void pump_sdl(void)
             if ((h = hwnd_of(e.window.windowID))) post(h, WM_CLOSE, 0, 0);
             break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            LOG("window: focus gained");
             if ((h = hwnd_of(e.window.windowID))) {
                 if (in_background) in_background = 0;       /* the game was never told it lost the focus */
                 else { post(h, WM_ACTIVATEAPP, 1, 0); post(h, WM_ACTIVATE, 1, 0); post(h, WM_SETFOCUS, 0, 0); }
@@ -197,6 +201,7 @@ static void pump_sdl(void)
             }
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
+            LOG("window: focus lost");
             if ((h = hwnd_of(e.window.windowID))) {
                 if (keep_running()) {
                     /* -background: the game is not told, so it and its sound carry on. Let go of everything held

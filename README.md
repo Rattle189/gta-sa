@@ -113,12 +113,8 @@ The mouse is grabbed while the window has focus; `SA_NO_MOUSE_GRAB=1` turns that
 | Mods, logs, the remembered video mode | `~/.local/share/gta_sa-linux` (or `$XDG_DATA_HOME`) |
 | Small settings | `~/.config/gta_sa-linux` (or `$XDG_CONFIG_HOME`) |
 
-The program was called sa-loader before and kept everything in `~/.local/share/sa-loader` and
-`~/.config/sa-loader`. The first start copies those to the new places, compares every copy with its
-original and says where things are now. The old folders are left as they are, and a file already in
-a new place is never overwritten: the terminal names such files, and the list is kept in
-`~/.local/share/gta_sa-linux/moved-from-sa-loader.txt`. If a copy fails, the old folders stay in use
-and the move is tried again at the next start.
+Folders from the time the program was called sa-loader (`~/.local/share/sa-loader`,
+`~/.config/sa-loader`) are no longer looked at.
 
 ## Graphics
 
