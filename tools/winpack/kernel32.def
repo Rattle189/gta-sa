@@ -6,6 +6,7 @@ GetModuleFileNameA@12
 GetPrivateProfileIntA@16
 VirtualProtect@16
 VirtualAlloc@16
+VirtualQuery@12
 GetSystemInfo@4
 GetTickCount@0
 GetCurrentProcess@0

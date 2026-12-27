@@ -37,6 +37,16 @@ int VirtualProtect(void *at, u32 len, u32 prot, u32 *old) { (void)at; (void)len;
 u32 VirtualAlloc(void *at, u32 len, u32 type, u32 prot) { (void)at; (void)type; (void)prot; void *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0); return p == MAP_FAILED ? 0 : (u32)(uptr)p; }
 void GetSystemInfo(void *out) { ((u32 *)out)[3] = (u32)(((unsigned long long)top_mb << 20) - 0x10001); }
 u32 GetTickCount(void) { return tick; }
+static u32 fake_free_mb, fake_block_mb;                      /* the address space as VirtualQuery tells it: used at the bottom, then free pieces of one size with a used page between them */
+u32 VirtualQuery(const void *at, void *out, u32 size)
+{
+    u32 a = (u32)(uptr)at, *m = out, top = (u32)(((unsigned long long)top_mb << 20) - 0x10000), piece = fake_block_mb << 20, period = piece + 0x10000;
+    u32 start = top - (fake_free_mb / fake_block_mb) * period;
+    (void)size; memset(m, 0, 28);
+    if (a < start) { m[3] = start - a; m[4] = 0x1000; }
+    else if (a < top) { u32 in = (a - start) % period; if (in < piece) { m[3] = piece - in; m[4] = 0x10000; } else { m[3] = period - in; m[4] = 0x1000; } }
+    return 28;
+}
 u32 GetCurrentProcess(void) { return 0xffffffffu; }
 int FlushInstructionCache(u32 h, const void *at, u32 len) { (void)h; (void)at; (void)len; return 1; }
 u32 CreateFileA(const char *path, u32 a, u32 b, void *c, u32 how, u32 d, u32 e)
@@ -67,7 +77,7 @@ static void fresh_game(int flag)
     W(0x4e82a4, 0x8a,0x15,0x49,0xcb,0xb7,0x00, 0x84,0xd2, 0x75,0x13, 0x8a,0x15,0x48,0xcb,0xb7,0x00, 0x84,0xd2, 0x75,0x09);
     W(HUD_CALL, 0xE8); w32(HUD_CALL + 1, HUD_DRAW - (HUD_CALL + 5));
     w32(0xB74494, 0); memset(AT(0xA9B0C8), 0, 4 * 700);
-    n_over = 0; as_loader = 0; top_mb = 2048; hud_draw_before = 0;
+    n_over = 0; as_loader = 0; top_mb = 2048; hud_draw_before = 0; stream_set = 0; fake_free_mb = 1500; fake_block_mb = 500; w32(STREAM_LIMIT, 0); w32(STREAM_USED, 0);
 }
 static void set(const char *key, int value) { overrides[n_over].key = key; overrides[n_over++].value = value; }
 static void check(int ok, const char *what) { checks++; if (!ok) { fails++; printf("FAIL: %s\n", what); } }
@@ -123,11 +133,27 @@ int main(void)
     }
 
     fresh_game(1); top_mb = 4096; run("flag set, 4 GB");
-    check(rd32(0x5b8e6a) == 1024u << 20, "streaming 1024 on 4 GB");
+    check(rd32(0x5b8e6a) == 512u << 20, "streaming 512 on 4 GB");
+    {   /* the low-space watch, with the game's start-up routine having stored the limit */
+        w32(STREAM_LIMIT, rd32(0x5b8e6a)); w32(STREAM_USED, 500u << 20);
+        tick = 10000; streaming_guard(); check(rd32(STREAM_LIMIT) == 512u << 20, "watch: plenty free, limit kept");
+        fake_free_mb = 300; fake_block_mb = 150; tick = 11000; streaming_guard(); check(rd32(STREAM_LIMIT) == 512u << 20, "watch: not more than every two seconds");
+        tick = 12100; streaming_guard(); check(rd32(STREAM_LIMIT) == (500u << 20) - (500u << 20) / 8, "watch: low, limit an eighth below what is loaded");
+        w32(STREAM_USED, 100u << 20); tick = 15000; streaming_guard(); check(rd32(STREAM_LIMIT) == 96u << 20, "watch: never under 96 MB");
+        tick = 18000; streaming_guard(); check(rd32(STREAM_LIMIT) == 96u << 20, "watch: stays there while low");
+        fake_free_mb = 920; fake_block_mb = 40; tick = 21000; streaming_guard(); check(rd32(STREAM_LIMIT) == 96u << 20, "watch: a small largest piece counts as low");
+        fake_free_mb = 1000; fake_block_mb = 500; tick = 24000; streaming_guard(); check(rd32(STREAM_LIMIT) == 112u << 20, "watch: creeps back up when plenty is free");
+        w32(STREAM_LIMIT, 508u << 20); tick = 27000; streaming_guard(); check(rd32(STREAM_LIMIT) == 512u << 20, "watch: back up to what was set and no further");
+        tick = 30000; streaming_guard(); check(rd32(STREAM_LIMIT) == 512u << 20, "watch: stops at what was set");
+        check(strstr(logged, "limit lowered from 512 to 437 MB") != 0, "watch: reports");
+        w32(STREAM_LIMIT, 900u << 20); fake_free_mb = 100; tick = 33000; streaming_guard(); tick = 36000; streaming_guard();
+        check(rd32(STREAM_LIMIT) == 900u << 20 && strstr(logged, "watch has stopped") != 0, "watch: a limit someone else raised is left alone");
+        printf("%s", strstr(logged, "streaming: address"));
+    }
     check(strstr(logged, "4096 MB; large-address flag in the exe: set") != 0, "address space line");
 
     fresh_game(1); top_mb = 3072; run("flag set, 3 GB");
-    check(rd32(0x5b8e6a) == 768u << 20, "streaming 768 on 3 GB");
+    check(rd32(0x5b8e6a) == 384u << 20, "streaming 384 on 3 GB");
 
     fresh_game(1); top_mb = 4096; set("MemoryMB", 3000); run("4 GB, 3000 MB asked for");
     check(rd32(0x5b8e6a) == 3000u << 20, "streaming 3000");
@@ -136,13 +162,19 @@ int main(void)
     fresh_game(1); top_mb = 4096; set("MemoryMB", 3000); W(0x40d3a7, 0x90); run("4 GB, 3000 MB asked for, one comparison unknown");
     check(rd32(0x5b8e6a) == 2047u << 20 && *AT(0x4099c0) == 0x7c, "streaming held to 2047, comparisons untouched");
 
+    fresh_game(1); top_mb = 4096; set("MemoryMB", 600); run("4 GB, 600 MB asked for");
+    check(rd32(0x5b8e6a) == 600u << 20 && strstr(logged, "WARNING") == 0, "no warning for a size that fits");
+    fresh_game(1); top_mb = 4096; set("LowSpaceFreeMB", 0); set("Variety", 0); run("4 GB, watch and traffic off");
+    check(rd32(HUD_CALL + 1) == HUD_DRAW - (HUD_CALL + 5) && !guard_on && strstr(logged, "low-space watch off (safixes.ini)") != 0, "HUD call untouched when nothing needs it");
+    fresh_game(1); top_mb = 4096; set("Variety", 0); run("4 GB, traffic off, watch on");
+    check(rd32(HUD_CALL + 1) == (u32)(uptr)hud_hook - (HUD_CALL + 5) && guard_on && !traffic_on, "HUD call taken for the watch alone");
     fresh_game(0); set("MemoryMB", 2000); run("2 GB, 2000 MB asked for");
     check(rd32(0x5b8e6a) == 2000u << 20 && strstr(logged, "WARNING") != 0, "warning when the address space is too small");
 
     fresh_game(0); w32(0x55113f, 5000); W(0x5b8fe3, 0x6a, 100); w32(0x5719bb, 9000); w32(0x5b8e6a, 512u << 20); W(0x4eb3d3, 0xe9); w32(HUD_CALL + 1, 0x500000 - (HUD_CALL + 5));
     run("another mod got there first: tasks, vehicle structures, references, streaming, one radio check, the HUD call inside the exe");
     check(rd32(0x55113f) == 5000 && AT(0x5b8fe3)[1] == 100 && rd32(0x5719bb) == 9000 && rd32(0x5719b1) == 0xB9B9A8 && rd32(0x5b8e6a) == 512u << 20 && *AT(0x4eb3d3) == 0xe9 && AT(0x4eb3d3)[1] == 0x49, "another mod's values kept");
-    check(rd32(0x551177) == 800 && AT(0x4eb9d9)[0] == 0x66 && AT(0x4e82a4)[0] == 0x66, "the rest still done");
+    check(rd32(0x551177) == 800 && AT(0x4eb9d9)[0] == 0x66 && AT(0x4e82a4)[0] == 0x66 && !guard_on && !traffic_on, "the rest still done; no watch on a limit that is not ours");
     check(rd32(HUD_CALL + 1) == 0x500000 - (HUD_CALL + 5) && strstr(logged, "2 of 3 checks") != 0, "HUD call kept, radio count");
 
     fresh_game(0); w32(HUD_CALL + 1, 0x10000000 - (HUD_CALL + 5)); run("another plugin took the HUD call first");

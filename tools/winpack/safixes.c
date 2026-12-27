@@ -24,6 +24,7 @@ IMP(u32) GetModuleFileNameA(u32, char *, u32);
 IMP(u32) GetPrivateProfileIntA(const char *, const char *, int, const char *);
 IMP(int) VirtualProtect(void *, u32, u32, u32 *);
 IMP(u32) VirtualAlloc(void *, u32, u32, u32);
+IMP(u32) VirtualQuery(const void *, void *, u32);
 IMP(void) GetSystemInfo(void *);
 IMP(u32) GetTickCount(void);
 IMP(u32) GetCurrentProcess(void);
@@ -153,8 +154,14 @@ static void raise_references(void)
  * it has just loaded and things stay undrawn. A plugin that changes the same instruction or writes the limit later
  * still wins, and so does a "memory" line in the game's stream.ini.
  * On Windows the right size hangs on the address space: 2 GB for the stock exe, 4 GB (3 GB on a 32-bit Windows
- * started with more user space) once the exe carries the large-address flag. */
-static u32 address_space_mb;
+ * started with more user space) once the exe carries the large-address flag. Every megabyte the game counts costs
+ * about three of address space there: Direct3D 9 keeps its own copy of each texture in the process and the driver
+ * another (measured: 1019 MB counted, 3099 MB committed, 144 MB of 4096 left). Hence 256, 384 and 512, and a watch
+ * on what is left (below). */
+static u32 address_space_mb, address_top;
+static u32 stream_set;                                       /* bytes we gave the game; 0 when the limit is not ours */
+#define STREAM_USED  0x8E4CB4u
+#define STREAM_LIMIT 0x8A5A80u
 static void raise_streaming(void)
 {
     LINE(o);
@@ -162,10 +169,10 @@ static void raise_streaming(void)
     if (want == 0) { say("streaming: memory left alone (safixes.ini)", 0); return; }
     if (want > 0 && want < 50) want = 50;
     if (want > 3840) want = 3840;
-    u32 mb = want > 0 ? (u32)want : address_space_mb >= 3800 ? 1024 : address_space_mb >= 2900 ? 768 : 256;
-    if (want > 0 && mb + 512 > address_space_mb) {
-        LINE(w); s(&w, "streaming: WARNING: "); n(&w, mb); s(&w, " MB asked for with only "); n(&w, address_space_mb);
-        s(&w, " MB of address space; the game will run out of room before it reaches that"); SAY(w);
+    u32 mb = want > 0 ? (u32)want : address_space_mb >= 3800 ? 512 : address_space_mb >= 2900 ? 384 : 256;
+    if (want > 0 && mb > address_space_mb / 6) {
+        LINE(w); s(&w, "streaming: WARNING: "); n(&w, mb); s(&w, " MB asked for with "); n(&w, address_space_mb);
+        s(&w, " MB of address space. Each MB costs about three with Direct3D 9, so the game can run out of room before it gets there"); SAY(w);
     }
     const u8 *q = AT(0x5b8e64);
     if (q[0] != 0xc7 || q[1] != 0x05 || rd32(0x5b8e64 + 2) != 0x8A5A80 || rd32(0x5b8e64 + 6) != 0x3200000) {
@@ -186,7 +193,7 @@ static void raise_streaming(void)
         if (!ok) { say("streaming: kept to 2047 MB: this executable's comparisons are not the known ones", 0); mb = 2047; }
     }
     u32 v = mb << 20;
-    if (poke(0x5b8e64 + 6, &v, 4)) { s(&o, "streaming: memory raised from 50 to "); n(&o, mb); s(&o, want > 0 ? " MB (safixes.ini)" : " MB (chosen for "); if (want <= 0) { n(&o, address_space_mb); s(&o, " MB of address space)"); } }
+    if (poke(0x5b8e64 + 6, &v, 4)) { stream_set = v; s(&o, "streaming: memory raised from 50 to "); n(&o, mb); s(&o, want > 0 ? " MB (safixes.ini)" : " MB (chosen for "); if (want <= 0) { n(&o, address_space_mb); s(&o, " MB of address space)"); } }
     else s(&o, "streaming: memory NOT changed: Windows refused the write");
     SAY(o);
 }
@@ -265,17 +272,78 @@ static void traffic_tick(void)
     }
     if (!told) { told = 1; say("traffic: variety is running (first pass over the cars on the road done)", 0); }
 }
-static void __cdecl hud_hook(void) { hud_draw_before(); traffic_tick(); }
-static void traffic_variety(u32 exe, u32 exe_end)
+
+/* ---- streaming memory when the address space runs low --------------------------------------------
+ * The limit above is a guess at what fits. Every two seconds this adds up what is still free in the address space.
+ * When little is left, or no large piece is, the game's limit is pulled below what it has loaded, so that it throws
+ * models and textures out as it loads the next ones; when plenty is free again the limit creeps back up to what was
+ * set. It only ever touches a limit this plugin set, and it cannot give back room that something else holds. */
+static int guard_free_mb = 400, guard_block_mb = 64;
+static void address_space_free(u32 *free_mb, u32 *largest_mb)
 {
-    if (!setting("traffic", "Variety", 1)) { say("traffic: variety off (safixes.ini)", 0); return; }
+    u32 m[7], at = 0x10000, fre = 0, largest = 0;            /* [3] size, [4] state: 0x10000 is free */
+    while (at < address_top && VirtualQuery(AT(at), m, 28) >= 28 && m[3]) {
+        if (m[4] == 0x10000) { fre += m[3] >> 10; if (m[3] > largest) largest = m[3]; }
+        if (at + m[3] <= at) break;
+        at += m[3];
+    }
+    *free_mb = fre >> 10; *largest_mb = largest >> 20;
+}
+static void streaming_guard(void)
+{
+    static u32 last_ms, told;
+    u32 now = GetTickCount(), free_mb, largest_mb, limit, used;
+    if (!stream_set || now - last_ms < 2000) return;
+    last_ms = now;
+    memcpy(&limit, AT(STREAM_LIMIT), 4); memcpy(&used, AT(STREAM_USED), 4);
+    if (limit > stream_set) { stream_set = 0; say("streaming: something else raised the limit; the low-space watch has stopped", 0); return; }
+    address_space_free(&free_mb, &largest_mb);
+    u32 to = limit;
+    if (free_mb < (u32)guard_free_mb || largest_mb < (u32)guard_block_mb) {
+        u32 base = used < limit ? used : limit;              /* an eighth below what is loaded, never under 96 MB */
+        to = base - base / 8;
+        if (to < (96u << 20)) to = 96u << 20;
+        if (to > limit) to = limit;
+    } else if (limit < stream_set && free_mb > (u32)guard_free_mb * 2 && largest_mb > (u32)guard_block_mb * 2) {
+        to = limit + (16u << 20) > stream_set ? stream_set : limit + (16u << 20);
+    }
+    if (to == limit) return;
+    memcpy(AT(STREAM_LIMIT), &to, 4);
+    if (to < limit && told < 40) {
+        told++;
+        LINE(o); s(&o, "streaming: address space low ("); n(&o, free_mb); s(&o, " MB free, largest piece "); n(&o, largest_mb);
+        s(&o, " MB) with "); n(&o, used >> 20); s(&o, " MB loaded; limit lowered from "); n(&o, limit >> 20); s(&o, " to "); n(&o, to >> 20); s(&o, " MB");
+        if (told == 40) s(&o, " (not reported again)");
+        SAY(o);
+    }
+}
+
+static int traffic_on, guard_on;
+static void __cdecl hud_hook(void) { hud_draw_before(); if (traffic_on) traffic_tick(); if (guard_on) streaming_guard(); }
+static void take_hud_call(u32 exe, u32 exe_end)
+{
+    traffic_on = setting("traffic", "Variety", 1) != 0;
+    guard_free_mb = setting("streaming", "LowSpaceFreeMB", 400);
+    if (guard_free_mb > 0 && guard_free_mb < 100) guard_free_mb = 100;
+    if (guard_free_mb > 2000) guard_free_mb = 2000;
+    guard_on = stream_set && guard_free_mb > 0;
+    if (!traffic_on) say("traffic: variety off (safixes.ini)", 0);
+    if (stream_set && !guard_on) say("streaming: low-space watch off (safixes.ini)", 0);
+    if (!traffic_on && !guard_on) return;
     /* The call must be there, going to CHud::Draw or to another plugin that took it first (which is then called in turn). */
     u32 target = HUD_CALL + 5 + rd32(HUD_CALL + 1);
-    if (*AT(HUD_CALL) != 0xE8 || (target != HUD_DRAW && target >= exe && target < exe_end)) { say("traffic: variety off: the game's HUD call is not where 1.0 US has it", 0); return; }
     u32 rel = (u32)(uptr)hud_hook - (HUD_CALL + 5);
-    hud_draw_before = (void (__cdecl *)(void))(uptr)target;
-    if (poke(HUD_CALL + 1, &rel, 4)) say("traffic: variety on (it reports once more when the game first draws its HUD)", 0);
-    else say("traffic: variety off: Windows refused the write", 0);
+    const char *why = 0;
+    if (*AT(HUD_CALL) != 0xE8 || (target != HUD_DRAW && target >= exe && target < exe_end)) why = "the game's HUD call is not where 1.0 US has it";
+    else { hud_draw_before = (void (__cdecl *)(void))(uptr)target; if (!poke(HUD_CALL + 1, &rel, 4)) why = "Windows refused the write"; }
+    if (traffic_on) { LINE(o); s(&o, why ? "traffic: variety off: " : "traffic: variety on (it reports once more when the game first draws its HUD)"); if (why) s(&o, why); SAY(o); }
+    if (guard_on) {
+        LINE(o);
+        if (why) { s(&o, "streaming: low-space watch off: "); s(&o, why); }
+        else { s(&o, "streaming: low-space watch on (the limit comes down when less than "); n(&o, (u32)guard_free_mb); s(&o, " MB of address space is free)"); }
+        SAY(o);
+    }
+    if (why) traffic_on = guard_on = 0;
 }
 
 /* ---- start ------------------------------------------------------------------------------------ */
@@ -302,7 +370,8 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
     {
         u32 si[9]; memset(si, 0, sizeof si);
         GetSystemInfo(si);                                   /* [3] is the highest address a program may use */
-        address_space_mb = ((si[3] ? si[3] : 0x7ffeffffu) >> 20) + 1;
+        address_top = si[3] ? si[3] : 0x7ffeffffu;
+        address_space_mb = (address_top >> 20) + 1;
         int flag = (*(u16 *)AT(pe + 22) & 0x20) != 0;
         LINE(o); s(&o, "address space: "); n(&o, address_space_mb); s(&o, " MB; large-address flag in the exe: "); s(&o, flag ? "set" : "NOT set");
         if (address_space_mb < 2100) s(&o, flag ? " (Windows still gives 2 GB: a 32-bit Windows needs its own switch for more)" : " (run set-laa.bat to give the game 4 GB)");
@@ -312,7 +381,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
     raise_references();
     raise_streaming();
     radio_menu_guard();
-    traffic_variety(exe, exe_end);
+    take_hud_call(exe, exe_end);
     say("done", 0);
     return 1;
 }

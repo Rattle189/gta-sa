@@ -22,7 +22,9 @@ What it does, each with its own line in safixes.ini:
     entity reference records, 3000 to 24000. Full pools are what crashes the game with more people, bigger maps and
     longer draw distances; the reference records running out is a known cause of crashes in explosions.
   - More streaming memory (models and textures kept loaded): 256 MB instead of 50 with the usual 2 GB of address
-    space, 1024 MB once the exe has 4 GB (part 2). Fewer missing textures and "black" walls with texture mods.
+    space, 512 MB once the exe has 4 GB (part 2). Fewer missing textures and "black" walls with texture mods.
+    Every megabyte of it costs about three of address space on Windows, so it also watches what is free and pulls
+    the limit down before the game runs out of room; safixes.log says when it had to.
   - The radio in the audio settings while a mod keeps the game unpaused in the menu (co-op does): it no longer
     restarts and loses its equaliser, and a station picked in the menu starts there, not after leaving it.
   - Traffic variety: the more cars of one model are on the road, the less likely the next one is the same.
