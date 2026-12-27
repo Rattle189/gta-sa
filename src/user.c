@@ -148,20 +148,22 @@ static void radio_trace(void)
  * first message poll, then 0x13 (decimal key numbers, milliseconds). */
 static void scripted_keys(void)
 {
-    static const char *script; static int init; static uint64_t start; static uint32_t release_vk, release_at, ext;
+    static const char *script; static int init; static uint64_t start; static uint32_t release_vk, release_at, ext, release_vk2;
     uint32_t now = (uint32_t)(SDL_GetTicks());
     if (!init) { init = 1; script = getenv("SA_AUTOKEYS"); start = now; }
     uint32_t h = 0;
     for (int i = 0; i < 8; i++) if (windows[i].used) { h = HWND_BASE + i * 4; break; }
-    if (release_vk && now >= release_at) { post(h, WM_KEYUP, release_vk, 0xc0000001u | ext); key_down[release_vk & 0xff] = 0; release_vk = 0; }
+    if (release_vk && now >= release_at) { post(h, WM_KEYUP, release_vk, 0xc0000001u | ext); key_down[release_vk & 0xff] = 0; release_vk = 0;
+        if (release_vk2) { post(h, WM_KEYUP, release_vk2, 0xc0000001u); key_down[release_vk2 & 0xff] = 0; release_vk2 = 0; } }
     if (!script || !*script || release_vk) return;
-    unsigned at = 0, vk = 0, hold = 80;
-    if (sscanf(script, "%u:%u:%u", &at, &vk, &hold) < 2) { script = NULL; return; }
+    unsigned at = 0, vk = 0, hold = 80, vk2 = 0;     /* time:key[:hold ms[:second key held with it]] */
+    if (sscanf(script, "%u:%u:%u:%u", &at, &vk, &hold, &vk2) < 2) { script = NULL; return; }
     if (now - start < at) return;
     LOG("scripted key %u", vk);
     ext = ((vk >= 0x21 && vk <= 0x28) || vk == 0x2d || vk == 0x2e) ? 0x1000000 : 0;
     key_down[vk & 0xff] = 1;
     post(h, WM_KEYDOWN, vk, 1 | ext); release_vk = vk; release_at = now + hold;
+    if (vk2) { key_down[vk2 & 0xff] = 1; post(h, WM_KEYDOWN, vk2, 1); release_vk2 = vk2; }
     script = strchr(script, ','); if (script) script++;
 }
 

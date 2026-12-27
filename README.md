@@ -154,6 +154,10 @@ equalisers are applied (see [Notable fixes](#notable-fixes) for Radio EQ); there
 `SA_NO_REVERB=1` turns it off, `SA_REVERB_ONLY=1` plays it alone, `SA_EAX_TRACE=1` logs the settings
 the game sends.
 
+Sound plugins that open an output of their own get one through the old wave output interface
+(`waveOut`), which is an SDL stream beside the game's. WASAPI and XAudio2 are not provided, so such
+plugins fall back to it. `SA_WAVE_TRACE=1` logs every five seconds how much they wrote and how loud.
+
 ## Mods
 
 **Where they go.** `~/.local/share/gta_sa-linux/mods` is laid over the game folder: files in it are
@@ -215,6 +219,9 @@ the terminal says so); removing the `.eml` of models you have not replaced avoid
 
 **Plugins finding each other.** `EnumProcessModules` lists the game and every loaded plugin, which
 is how SilentPatch notices ImVehFt and leaves the licence plates to it.
+
+**Plugins built with MinGW.** These link against the older `msvcrt.dll` instead of the universal C
+runtime. The loader answers both from the same built-in C runtime, so no Microsoft runtime is needed.
 
 **Plugins that download.** `libcurl.dll` is provided for plugins that fetch a file, such as
 CrashInfo's list of known crashes. The download is made by the system's curl, over http or https
@@ -310,7 +317,7 @@ hide it. `SA_EQLOG=1` logs every equaliser call and the radio's state.
 alone, and only handles the menu's station changes, when it is paused. A mod that keeps the game
 running while the menu is open (co-op has to) made the radio restart in the audio settings without
 its bass mode, lose Radio EQ for good, and ignore station changes there. An open menu now counts as a
-pause for those two checks, so the music carries on into the menu, Radio EQ follows its switch live,
+pause for the three checks involved, so the music carries on into the menu, Radio EQ follows its switch live,
 and stations can be changed. Single player is unchanged. `SA_STOCK_RADIO=1` keeps the game's own
 checks.
 
