@@ -1096,6 +1096,14 @@ int main(int argc, char **argv)
 {
     start_time = time(NULL);
     trace = getenv("SA_TRACE") != NULL;
+    {   /* Steam's overlay watches the keyboard through X11 only: on a Wayland desktop it draws but never sees Shift+Tab.
+         * When its library is preloaded, use X11 (through XWayland) unless a video driver was chosen by hand. */
+        const char *pre = getenv("LD_PRELOAD");
+        if (pre && strstr(pre, "gameoverlayrenderer") && !getenv("SDL_VIDEODRIVER") && getenv("DISPLAY")) {
+            setenv("SDL_VIDEODRIVER", "x11", 1);
+            fprintf(stderr, "[sa] Steam overlay preloaded: using X11 for the window so the overlay can see the keyboard\n");
+        }
+    }
     if (getenv("SA_STOCK_TRAFFIC")) traffic_variety = 0;
     saved_argv = argv;
     int check_mods = 0, save_game = 0, memlog = getenv("SA_MEMLOG") != NULL; const char *path = NULL, *dir_arg = getenv("SA_GAME_DIR");
