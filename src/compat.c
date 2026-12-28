@@ -392,6 +392,11 @@ SFN(c_reg_not_found) { (void)a; return 2; }                             /* ERROR
 uint64_t wo_Open(uint32_t *), wo_Close(uint32_t *), wo_PrepareHeader(uint32_t *), wo_UnprepareHeader(uint32_t *), wo_Write(uint32_t *), wo_Reset(uint32_t *), wo_GetNumDevs(uint32_t *);   /* dsound.c */
 /* Small things plugins of map and graphics packs ask for. */
 #include <sys/random.h>
+/* For CLEO 5 and its plugins. StrStrIA: find text in text without regard to case. GetKeyboardState: no key is reported
+ * as held. GetFileTime: the three times are given as zero. PostMessageA and SendInput: nothing is delivered. */
+SFN(c_StrStrIA) { if (!a[0] || !a[1]) return 0; char *r = strcasestr((char *)P(a[0]), (char *)P(a[1])); return r ? G(r) : 0; }
+SFN(c_GetKeyboardState) { memset(P(a[0]), 0, 256); return 1; }
+SFN(c_GetFileTime) { for (int i = 1; i <= 3; i++) if (a[i]) memset(P(a[i]), 0, 8); return 1; }
 SFN(c_random_bytes) { uint8_t *p = P(a[0]); size_t left = a[1]; while (left) { ssize_t n = getrandom(p, left, 0); if (n <= 0) return 0; p += n; left -= (size_t)n; } return 1; }   /* SystemFunction036 (RtlGenRandom) */
 SFN(c_no_more) { (void)a; return 0; }                    /* Process32First/Next: no other processes to show */
 SFN(c_no_controller) { (void)a; return 1167; }           /* XInputGetState/SetState: ERROR_DEVICE_NOT_CONNECTED */
@@ -401,6 +406,8 @@ SFN(c_not_supported) { (void)a; return 50; }             /* DisplayConfigGetDevi
 const struct import_def compat_defs[] = {
     {"ADVAPI32.dll","SystemFunction036",2,c_random_bytes}, {"KERNEL32.dll","FreeResource",1,c_zero},
     {"KERNEL32.dll","Process32First",2,c_no_more}, {"KERNEL32.dll","Process32Next",2,c_no_more},
+    {"SHLWAPI.dll","StrStrIA",2,c_StrStrIA}, {"USER32.dll","GetKeyboardState",1,c_GetKeyboardState}, {"KERNEL32.dll","GetFileTime",4,c_GetFileTime},
+    {"USER32.dll","PostMessageA",4,c_one}, {"USER32.dll","SendInput",3,c_zero},
     {"KERNEL32.dll","SetDllDirectoryA",1,c_one}, {"KERNEL32.dll","SetPriorityClass",2,c_one},
     {"USER32.dll","DisplayConfigGetDeviceInfo",1,c_not_supported},
     {"XINPUT1_3.dll","#2",2,c_no_controller}, {"XINPUT1_3.dll","#100",2,c_no_controller}, {"XINPUT1_3.dll","#3",2,c_no_controller},

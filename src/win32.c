@@ -187,15 +187,16 @@ FN(k_GetStartupInfoA) { memset(P(a[0]), 0, 68); *(uint32_t *)P(a[0]) = 68; retur
 /* Libraries we provide ourselves get a token handle; their functions come from the import table. */
 /* dpnhpast is only probed for presence by the game's DirectX version check */
 static const char *const modules[] = { "ddraw", "dinput", "dinput8", "d3d8", "d3d9", "dsound", "dpnhpast", "steam_api", "user32", "kernel32",
-                                       "kernelbase", "advapi32", "shell32", "gdi32", "ole32", "winmm", "version", "shlwapi", "comctl32", "psapi", "ntdll", "xinput1_3" };
+                                       "kernelbase", "advapi32", "shell32", "gdi32", "ole32", "winmm", "version", "shlwapi", "comctl32", "psapi", "ntdll", "xinput1_3", "bass" };
 #define STEAM_MOD 7
 #define NMOD (int)(sizeof modules / sizeof *modules)
 static uint32_t module_handle(const char *name, int loadable)
 {
-    char base[64]; snprintf(base, sizeof base, "%s", name);
+    const char *leaf = strrchr(name, '\\'); if (!leaf) leaf = strrchr(name, '/');
+    /* CLEO 5 asks for its sound library by whole path; the real one cannot play here, so the silent stand-in answers */
+    char base[64]; snprintf(base, sizeof base, "%s", leaf && !strcasecmp(leaf + 1, "bass.dll") ? leaf + 1 : name);
     char *dot = strrchr(base, '.'); if (dot && !strcasecmp(dot, ".dll")) *dot = 0;
     /* steam_api.dll is asked for by its whole path in a plugin's folder; it exists only when the Linux Steam library does */
-    const char *leaf = strrchr(name, '\\'); if (!leaf) leaf = strrchr(name, '/');
     if (leaf && !strcasecmp(leaf + 1, "steam_api.dll")) {
         if (!steam_bridge_available(name)) return 0;
         steam_bridge_handle(0x7f000000u + (STEAM_MOD << 16));

@@ -37,7 +37,7 @@ place for later starts. `./gta_sa --help` lists every option.
 ## What works and what does not
 
 Works: menus, a new game, saved games, keyboard and mouse, sound with reverb, the Vulkan renderer
-(DXVK) and the loader's own OpenGL renderer, fullscreen and windowed modes, `.asi` plugins, CLEO 4,
+(DXVK) and the loader's own OpenGL renderer, fullscreen and windowed modes, `.asi` plugins, CLEO 4 and 5,
 Mod Loader, SilentPatch, the Widescreen Fix, the III.VC.SA Limit Adjuster, CrashInfo, and the SA:COOP
 co-op mod with Steam invites and Discord status.
 
@@ -163,6 +163,11 @@ plugins fall back to it. `SA_WAVE_TRACE=1` logs every five seconds how much they
 **Where they go.** `~/.local/share/gta_sa-linux/mods` is laid over the game folder: files in it are
 found first, and anything a mod writes "into the game folder" lands there. Every `.asi` in it or in
 its `scripts` folder is loaded before the game starts; no ASI Loader DLL is needed.
+
+**CLEO.** CLEO 4 and CLEO 5 both run. Put `CLEO.asi` and its `cleo` folder into the mods folder. An
+ASI Loader that comes in the same archive (`vorbisFile.dll` and the like) is not needed and is not
+loaded; leaving it there does no harm. CLEO's `bass.dll` is not loaded either: the loader answers in
+its place without sound, so scripts run but their own audio streams stay silent.
 
 **Mod Loader.** Put `modloader.asi` and its `modloader` folder into the mods folder as you would
 into the game folder on Windows.

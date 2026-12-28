@@ -19,7 +19,7 @@ SFN(b_no_stream)
     last_error = BASS_ERROR_FILEFORM;
     return 0;
 }
-SFN(b_GetVersion) { (void)a; return 0x02040a00; }           /* 2.4.10 */
+SFN(b_GetVersion) { (void)a; return 0x02041203; }           /* 2.4.18.3, the least CLEO 5 accepts */
 SFN(b_ErrorGetCode) { (void)a; return (uint32_t)last_error; }
 SFN(b_GetDeviceInfo)                          /* { name, driver, flags } */
 {
@@ -44,5 +44,6 @@ const struct import_def bass_defs[] = {
     {B,"BASS_ChannelFlags",3,b_no_handle}, {B,"BASS_ChannelSetPosition",4,b_no_handle}, {B,"BASS_ChannelSet3DPosition",4,b_no_handle},
     {B,"BASS_ChannelSetAttribute",3,b_no_handle}, {B,"BASS_ChannelGetAttribute",3,b_no_handle}, {B,"BASS_ChannelIsActive",1,b_no_handle},
     {B,"BASS_ChannelSet3DAttributes",7,b_no_handle}, {B,"BASS_ChannelBytes2Seconds",3,b_double}, {B,"BASS_ChannelGetLength",2,b_GetLength},
+    {B,"BASS_SetConfig",2,b_true}, {B,"BASS_ChannelSeconds2Bytes",3,b_GetLength}, {B,"BASS_ChannelGetPosition",2,b_GetLength},
 };
 const int bass_def_count = sizeof bass_defs / sizeof bass_defs[0];
