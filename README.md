@@ -42,7 +42,8 @@ Mod Loader, SilentPatch, the Widescreen Fix, the III.VC.SA Limit Adjuster, Crash
 co-op mod with Steam invites and Discord status.
 
 Not yet: intro movies (skipped), game controllers, audio streams played by CLEO scripts (CLEO's
-`bass.dll` is answered by a silent stand-in), Steam's overlay inside the game.
+`bass.dll` is answered by a silent stand-in). Steam's overlay works when the game is started from
+Steam (see "Steam overlay" under Co-op), not when it is started from a terminal.
 
 ## Building
 
@@ -256,6 +257,12 @@ folder beside its `steam_api.dll`, have Steam running, and set `enabled = 1` und
 library of the wrong kind is refused with a line saying so, and without one the terminal names the
 place it should go and the game runs on without Steam. The library is not in this repository and not
 packed into `gta_sa`. Invites go through Steam's friends window.
+
+**Steam overlay.** Add `gta_sa` to Steam with "Add a Non-Steam Game" and start it from there: Steam
+then sets its overlay up itself and Shift+Tab opens it. Options such as `-background` or
+`-streammem 2048` go in the "Launch Options" box of the game's Properties in Steam. Started from a
+terminal with the overlay library preloaded by hand, Steam notices the game but the overlay stays
+dark.
 
 **Discord status.** The pipe the mod opens is connected to Discord's socket in the user's runtime
 folder (Flatpak and Snap places included). `enabled = 0` under `[discord]` in `coop.ini` keeps it
