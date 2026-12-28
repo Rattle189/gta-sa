@@ -332,8 +332,10 @@ hide it. `SA_EQLOG=1` logs every equaliser call and the radio's state.
 alone, and only handles the menu's station changes, when it is paused. A mod that keeps the game
 running while the menu is open (co-op has to) made the radio restart in the audio settings without
 its bass mode, lose Radio EQ for good, and ignore station changes there. An open menu now counts as a
-pause for the three checks involved, so the music carries on into the menu, Radio EQ follows its switch live,
-and stations can be changed. Single player is unchanged. `SA_STOCK_RADIO=1` keeps the game's own
+pause for the four checks involved, so the music carries on into the menu, Radio EQ follows its switch live,
+and stations can be changed. The menu's own question "is the radio still retuning?" follows the
+same rule; without that, a retune under way when the menu opened never ended and the menu, a save's
+"OK" screen for one, could not be left. Single player is unchanged. `SA_STOCK_RADIO=1` keeps the game's own
 checks.
 
 **Game limits.** Several fixed-size pools are raised at start (see [Tuning](#tuning)), enough for

@@ -224,6 +224,10 @@ static void radio_menu_guard(void)
     static const struct { uint32_t at; uint8_t jcc_was[4], jcc_now[2]; } spots[] = {
         { 0x4eb3d3, { 0x75, 0x09, 0x74, 0x3d }, { 0x74, 0x3f } },
         { 0x4eb9d9, { 0x75, 0x19, 0x75, 0x10 }, { 0x75, 0x12 } },
+        /* 0x4dd480, "is a retune being heard?": paused it reads the menu's flag, otherwise the in-game one. The menu
+         * will not close while the answer is yes. With the service above on the menu's side, an in-game retune that
+         * was under way when the menu opened was never finished, and the menu (a save's "OK" screen) stayed for good. */
+        { 0x4dd480, { 0x75, 0x10, 0x75, 0x07 }, { 0x75, 0x09 } },
     };
     if (image_base != 0x400000 || image_size < 0x200000 || getenv("SA_STOCK_RADIO")) return;
     int done = 0;
@@ -246,7 +250,7 @@ static void radio_menu_guard(void)
         uint8_t *q = P(0x4e82a4);
         if (!memcmp(q, was, sizeof was)) { memcpy(q, now, sizeof now); done++; }
     }
-    if (done) LOG("radio: an open menu counts as a pause (%d of 3 checks), so the audio settings keep and change the station as in a paused game", done);
+    if (done) LOG("radio: an open menu counts as a pause (%d of 4 checks), so the audio settings keep and change the station as in a paused game", done);
 }
 static void widen_model_stores(void);
 static void raise_game_limits(void)
