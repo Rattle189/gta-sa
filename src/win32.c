@@ -202,9 +202,11 @@ static uint32_t module_handle(const char *name, int loadable)
         steam_bridge_handle(0x7f000000u + (STEAM_MOD << 16));
         return 0x7f000000u + (STEAM_MOD << 16);
     }
-    (void)loadable;
     for (int i = 0; i < NMOD; i++)
         if (!strcasecmp(base, modules[i])) {
+            /* The silent sound stand-in is given to whoever loads bass.dll, but not shown to those who only look
+             * whether it is there: a sound mod that finds it tries to route real BASS channels through it and waits forever. */
+            if (!loadable && !strcmp(modules[i], "bass")) return 0;
             if (i == STEAM_MOD) { if (!steam_bridge_available(NULL)) return 0; steam_bridge_handle(0x7f000000u + (i << 16)); }
             return 0x7f000000u + (i << 16);
         }
