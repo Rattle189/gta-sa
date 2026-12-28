@@ -244,6 +244,8 @@ static void SDLCALL mix(void *user, SDL_AudioStream *s, int additional, int tota
     }
 }
 
+SDL_AudioDeviceID loader_audio_device(void) { return out_device(); }
+
 static void start_output(void)
 {
     if (stream) return;

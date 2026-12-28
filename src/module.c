@@ -65,6 +65,7 @@ static struct module *module_at(uint32_t base)
 uint32_t module_find(const char *name) { struct module *m = find_module(name); return m ? m->base : 0; }
 int module_is_loaded(uint32_t base) { return module_at(base) != NULL; }
 const char *module_file_name(uint32_t base) { struct module *m = module_at(base); return m ? (m->rel[0] ? m->rel : m->name) : NULL; }
+uint32_t module_size(uint32_t base) { struct module *m = module_at(base); return m ? m->size : 0; }
 /* The library whose code contains this address, for diagnostics. */
 int module_list(uint32_t *out, int max)        /* the bases of the loaded libraries, in the order they were loaded */
 {

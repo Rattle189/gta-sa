@@ -41,8 +41,7 @@ Works: menus, a new game, saved games, keyboard and mouse, sound with reverb, th
 Mod Loader, SilentPatch, the Widescreen Fix, the III.VC.SA Limit Adjuster, CrashInfo, and the SA:COOP
 co-op mod with Steam invites and Discord status.
 
-Not yet: intro movies (skipped), game controllers, audio streams played by CLEO scripts (CLEO's
-`bass.dll` is answered by a silent stand-in). Steam's overlay works when the game is started from
+Not yet: intro movies (skipped), game controllers, internet radio from CLEO scripts. Steam's overlay works when the game is started from
 Steam (see "Steam overlay" under Co-op), not when it is started from a terminal.
 
 ## Building
@@ -167,7 +166,10 @@ its `scripts` folder is loaded before the game starts; no ASI Loader DLL is need
 **CLEO.** CLEO 4 and CLEO 5 both run. Put `CLEO.asi` and its `cleo` folder into the mods folder. An
 ASI Loader that comes in the same archive (`vorbisFile.dll` and the like) is not needed and is not
 loaded; leaving it there does no harm. CLEO's `bass.dll` is not loaded either: the loader answers in
-its place without sound, so scripts run but their own audio streams stay silent.
+its place and plays the files scripts ask for itself (MP3, Ogg Vorbis and WAV, with volume, speed,
+looping and 3D position). MP3 needs `libmpg123` on the system, which most desktops have (package
+`mpg123`); without it MP3 files stay silent and everything else still works. Internet radio streams
+are not played. Scripts kept in Mod Loader folders find their `.ini` files there, as on Windows.
 
 **Mod Loader.** Put `modloader.asi` and its `modloader` folder into the mods folder as you would
 into the game folder on Windows.

@@ -260,7 +260,21 @@ FN(k_SetLastError) { set_err(a[0]); return 0; }
 FN(k_ExitProcess) { LOG("ExitProcess(%u)", a[0]); if (getenv("SA_EXIT_TRACE")) dump_recent_calls(); _exit(a[0]); }   /* no host destructors: other threads may still be in game code */
 FN(k_TerminateProcess) { if (sync_process_stop(a[0])) return 1; LOG("TerminateProcess(%#x, %u)", a[0], a[1]); exit(a[1]); }
 FN(k_FatalAppExitA) { LOG("FatalAppExit: %s", (char *)P(a[1])); exit(3); }
-FN(k_OutputDebugStringA) { LOG("debug: %s", (char *)P(a[0])); return 0; }
+/* Plugins' debug messages. One that repeats (compared without its digits, as times and numbers change) is shown
+ * three times, then only at its 100th, 1000th, 10000th... repeat, so that a script retrying every frame cannot bury the log. */
+FN(k_OutputDebugStringA)
+{
+    static struct { uint32_t hash, n; } seen[64]; static unsigned next;
+    const char *m = P(a[0]); uint32_t h = 2166136261u; int ink = 0;
+    for (const char *q = m; *q; q++) { if (*q > ' ') ink = 1; if (*q < '0' || *q > '9') h = (h ^ (uint8_t)*q) * 16777619u; }
+    if (!ink) return 0;
+    int k; for (k = 0; k < 64 && seen[k].hash != h; k++) ;
+    if (k == 64) { k = next++ % 64; seen[k].hash = h; seen[k].n = 0; }
+    uint32_t n = ++seen[k].n, p10 = 100; while (p10 < n && p10 < 1000000000u) p10 *= 10;
+    if (n <= 3) LOG("debug: %s", m);
+    else if (n == p10) LOG("debug: %s  (a message of this kind has now come %u times; most are not shown)", m, n);
+    return 0;
+}
 FN(k_OutputDebugStringW) { uint8_t b[1024]; const uint16_t *w = P(a[0]); int n = 0; while (w[n]) n++; n = loader_wide_to_utf8(w, n, b, sizeof b - 1); b[n < 0 ? 0 : n] = 0; LOG("debug: %s", (char *)b); return 0; }
 /* Debug builds of plugins check the heap as they go: ours has no Windows bookkeeping to check. */
 FN(k_HeapValidate) { return 1; }

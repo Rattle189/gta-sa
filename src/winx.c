@@ -124,6 +124,8 @@ static int ini_section(const char *win_file, const char *section, int (*each)(co
     char path[PATH_MAX * 2], line[2048]; int in = 0, found = 0;
     loader_host_path(win_file, path, 0);
     FILE *f = fopen(path, "r");
+    static int tell = -1; if (tell < 0) tell = getenv("SA_FILE_TRACE") != NULL;
+    if (tell) LOG("settings file \"%s\" [%s] -> %s%s", win_file, section, path, f ? "" : " (not found)");
     if (!f) return 0;
     while (fgets(line, sizeof line, f)) {
         char *s = trim(line);
@@ -731,6 +733,28 @@ SFN(k_SymSetOptions) { return a[0]; }
 SFN(k_SymCleanup) { (void)a; return 1; }
 SFN(k_Snapshot) { (void)a; uint32_t args[4] = { 0, 1, 1, 0 }; return k_CreateEventA(args); }
 SFN(k_NoMore) { (void)a; set_err(18); return 0; }
+/* Module32First/Next: the libraries loaded from files, in load order. Mod Loader walks this list to find CLEO's
+ * plugins and point their file calls at the mod folders; without it scripts never found settings files kept there.
+ * MODULEENTRY32: size, id, process, two counts, base, size, handle, name[256], path[260] (wide: the same in WCHAR). */
+static __thread int snap_at;
+static int module_entry(uint32_t out, int wide)
+{
+    uint32_t bases[128]; int n = module_list(bases, 128);
+    if (n > 128) n = 128;
+    if (snap_at >= n) { set_err(18); return 0; }
+    uint32_t base = bases[snap_at++], *e = P(out);
+    const char *rel = module_file_name(base); if (!rel) rel = "";
+    const char *leaf = strrchr(rel, '\\'); leaf = leaf ? leaf + 1 : rel;
+    char full[300]; snprintf(full, sizeof full, "C:\\GTASA\\%s", rel);
+    e[1] = 1; e[2] = (uint32_t)getpid(); e[3] = e[4] = 1; e[5] = base; e[6] = module_size(base); e[7] = base;
+    if (wide) { widen((uint16_t *)(e + 8), leaf, 256); widen((uint16_t *)(e + 8) + 256, full, 260); }
+    else { snprintf((char *)(e + 8), 256, "%s", leaf); snprintf((char *)(e + 8) + 256, 260, "%.259s", full); }
+    return 1;
+}
+SFN(k_Module32First) { snap_at = 0; return module_entry(a[1], 0); }
+SFN(k_Module32Next) { return module_entry(a[1], 0); }
+SFN(k_Module32FirstW) { snap_at = 0; return module_entry(a[1], 1); }
+SFN(k_Module32NextW) { return module_entry(a[1], 1); }
 /* The thread list holds the calling thread only, which is the one a caller never needs to pause. */
 SFN(k_Thread32First) { uint32_t *e = P(a[1]); e[1] = 0; e[2] = teb()[9]; e[3] = (uint32_t)getpid(); e[4] = 8; e[5] = e[6] = 0; return 1; }
 SFN(k_declined) { (void)a; set_err(50); return 0; }
@@ -1062,11 +1086,11 @@ const struct import_def extra_defs[] = {
     {"GDI32.dll","GetTextExtentExPointW",7,zero}, {"GDI32.dll","GetTextMetricsA",2,zero}, {"GDI32.dll","ScriptBreak",4,fail_hresult},
     {K,"CreateFileMappingA",6,k_CreateFileMappingA}, {K,"OpenFileMappingA",3,k_OpenFileMappingA}, {K,"MapViewOfFile",5,k_MapViewOfFile},
     {K,"UnmapViewOfFile",1,k_UnmapViewOfFile}, {K,"WaitForMultipleObjects",4,k_WaitForMultipleObjects}, {K,"ReadDirectoryChangesW",8,k_ReadDirectoryChangesW},
-    {K,"GetFileAttributesExA",3,k_GetFileAttributesExA}, {K,"Module32First",2,k_NoMore}, {K,"Module32Next",2,k_NoMore},
+    {K,"GetFileAttributesExA",3,k_GetFileAttributesExA}, {K,"Module32First",2,k_Module32First}, {K,"Module32Next",2,k_Module32Next},
     {"dbghelp.dll","SymInitialize",3,k_SymFalse}, {"dbghelp.dll","StackWalk64",9,k_SymFalse}, {"dbghelp.dll","SymFromAddr",5,k_SymFalse},
     {"dbghelp.dll","SymCleanup",1,k_SymCleanup}, {"dbghelp.dll","SymSetOptions",1,k_SymSetOptions},
     {K,"CreateToolhelp32Snapshot",2,k_Snapshot}, {K,"Thread32First",2,k_Thread32First}, {K,"Thread32Next",2,k_NoMore},
-    {K,"Module32FirstW",2,k_NoMore}, {K,"Module32NextW",2,k_NoMore}, {K,"Process32FirstW",2,k_NoMore}, {K,"Process32NextW",2,k_NoMore},
+    {K,"Module32FirstW",2,k_Module32FirstW}, {K,"Module32NextW",2,k_Module32NextW}, {K,"Process32FirstW",2,k_NoMore}, {K,"Process32NextW",2,k_NoMore},
     {K,"OpenThread",3,k_declined}, {K,"OpenProcess",3,k_declined}, {K,"OpenEventW",3,k_OpenEventW}, {K,"GetThreadContext",2,k_declined},
     {K,"SetThreadContext",2,k_declined}, {K,"CreateProcessA",10,k_declined}, {K,"CreateProcessW",10,k_CreateProcessW}, {K,"CreateEventW",4,k_CreateEventA}, {K,"SetConsoleCP",1,one}, {K,"SetConsoleOutputCP",1,one}, {K,"SetConsoleTitleW",1,one},
     {K,"CreateHardLinkW",3,k_declined}, {K,"CreateSymbolicLinkW",3,k_declined}, {K,"DeviceIoControl",8,k_declined}, {K,"SetFileInformationByHandle",4,k_declined},
