@@ -178,6 +178,25 @@ SFN(k_GetPrivateProfileSectionW)              /* "key=value\0key=value\0\0" */
     return o.len ? o.len - 1 : 0;
 }
 
+static int ini_collect_a(const char *k, const char *v, void *ctx)
+{
+    struct sect_out *o = ctx; char entry[2100];
+    int n = snprintf(entry, sizeof entry, *v ? "%s=%s" : "%s", k, v);
+    if (o->len + n + 2 > o->cap) return 1;
+    memcpy((char *)o->out + o->len, entry, n + 1);
+    o->len += n + 1;
+    return 0;
+}
+SFN(k_GetPrivateProfileSectionA)              /* (section, buffer, size, file): "key=value\0key=value\0\0", returns the characters written */
+{
+    struct sect_out o = { P(a[1]), a[2], 0 }; char *out = P(a[1]);
+    if (a[2] < 2) return 0;
+    out[0] = out[1] = 0;
+    if (a[0] && a[3]) ini_section(P(a[3]), P(a[0]), ini_collect_a, &o);
+    out[o.len] = 0;
+    return o.len ? o.len - 1 : 0;
+}
+
 
 /* ---- more file calls --------------------------------------------------- */
 static void find_widen(uint32_t out, const uint8_t *tmp)
@@ -349,7 +368,25 @@ SFN(k_Three) { return 3; }
 
 
 /* ---- newer Windows calls that modern C++ runtimes inside plugins use ---- */
-SFN(k_FlsAlloc) { (void)a; return k_TlsAlloc(NULL); }       /* no fibers here: fiber-local is thread-local */
+/* Fiber-local slots. There are no fibers here, so they are thread-local, but they get a table of their own: every
+ * plugin built with a recent C runtime takes one, and with CLEO 5's dozen plugins the 63 thread-local slots ran
+ * out, after which the next plugin's start-up failed. */
+enum { FLS_SLOTS = 1024 };
+static uint8_t fls_used[FLS_SLOTS];
+static __thread uint32_t fls_val[FLS_SLOTS];
+static pthread_mutex_t fls_lock = PTHREAD_MUTEX_INITIALIZER;
+SFN(k_FlsAlloc)
+{
+    (void)a; uint32_t r = 0xffffffff;
+    pthread_mutex_lock(&fls_lock);
+    for (int i = 1; i < FLS_SLOTS; i++) if (!fls_used[i]) { fls_used[i] = 1; r = i; break; }
+    pthread_mutex_unlock(&fls_lock);
+    if (r != 0xffffffff) fls_val[r] = 0;
+    return r;
+}
+SFN(k_FlsFree) { if (a[0] && a[0] < FLS_SLOTS) fls_used[a[0]] = 0; return 1; }
+SFN(k_FlsGetValue) { set_err(0); return a[0] < FLS_SLOTS ? fls_val[a[0]] : 0; }
+SFN(k_FlsSetValue) { if (a[0] >= FLS_SLOTS) return 0; fls_val[a[0]] = a[1]; return 1; }
 SFN(k_FindFirstFileW) { uint32_t args[6] = { a[0], 0, a[1], 0, 0, 0 }; return k_FindFirstFileExW(args); }
 SFN(k_GetFileAttributesW) { char *n = narrow(a[0]); uint32_t arg = G(n); uint64_t r = k_GetFileAttributesA(&arg); if (trace) LOG("  GetFileAttributesW(\"%s\") -> %#x", n, (uint32_t)r); lfree(n); return r; }
 SFN(k_GetFileAttributesExW)
@@ -968,7 +1005,7 @@ const struct import_def extra_defs[] = {
     {K,"GetModuleFileNameW",3,k_GetModuleFileNameW}, {K,"GetCommandLineW",0,k_GetCommandLineW},
     {K,"SetFilePointerEx",5,k_SetFilePointerEx}, {K,"GetFileSizeEx",2,k_GetFileSizeEx}, {K,"FindFirstFileExA",6,k_FindFirstFileExA},
     {K,"GetPrivateProfileIntA",4,k_GetPrivateProfileIntA}, {K,"GetPrivateProfileIntW",4,k_GetPrivateProfileIntW},
-    {K,"GetPrivateProfileSectionW",4,k_GetPrivateProfileSectionW},
+    {K,"GetPrivateProfileSectionW",4,k_GetPrivateProfileSectionW}, {K,"GetPrivateProfileSectionA",4,k_GetPrivateProfileSectionA},
     {K,"FlushInstructionCache",3,one}, {K,"CreateSemaphoreW",4,k_CreateSemaphoreW},
     {K,"CreateActCtxW",1,k_CreateActCtxW}, {K,"ActivateActCtx",2,zero}, {K,"DeactivateActCtx",2,one}, {K,"ReleaseActCtx",1,zero},
     {K,"GetConsoleCP",0,zero}, {K,"GetConsoleMode",2,zero}, {K,"WriteConsoleW",5,zero}, {K,"ReadConsoleW",5,zero},
@@ -982,7 +1019,7 @@ const struct import_def extra_defs[] = {
     {K,"CopyFileA",3,k_CopyFileA}, {K,"MoveFileA",2,k_MoveFileA}, {K,"RemoveDirectoryA",1,k_RemoveDirectoryA},
     {K,"SetFileAttributesA",2,k_SetFileAttributesA}, {K,"GetPrivateProfileStringA",6,k_GetPrivateProfileStringA},
     {K,"WritePrivateProfileStringA",4,k_WritePrivateProfileStringA},
-    {K,"FlsAlloc",1,k_FlsAlloc}, {K,"FlsGetValue",1,k_TlsGetValue}, {K,"FlsSetValue",2,k_TlsSetValue}, {K,"FlsFree",1,k_TlsFree},
+    {K,"FlsAlloc",1,k_FlsAlloc}, {K,"FlsGetValue",1,k_FlsGetValue}, {K,"FlsSetValue",2,k_FlsSetValue}, {K,"FlsFree",1,k_FlsFree},
     {K,"AddVectoredExceptionHandler",2,one}, {K,"RemoveVectoredExceptionHandler",1,one},
     {K,"CreateWaitableTimerW",3,k_WaitableTimer}, {K,"SetWaitableTimer",6,one}, {K,"CreateTimerQueueTimer",7,zero},
     {K,"MoveFileW",2,k_MoveFileW}, {K,"GetModuleHandleExA",3,k_GetModuleHandleExA}, {K,"GetConsoleOutputCP",0,zero},

@@ -96,7 +96,10 @@ static uint64_t import_dispatch(uint32_t idx, uint32_t *args, struct call_out *o
     cur_out = out;
     const struct import_def *d = bound[idx].def;
     *pop = d->nargs < 0 ? 0 : d->nargs * 4;
-    if (trace || !d->fn) {
+    static const char *only; static int only_read;        /* SA_TRACE_ONLY=ReadFile,CloseHandle narrows SA_TRACE to those names */
+    if (!only_read) { only = getenv("SA_TRACE_ONLY"); only_read = 1; }
+    int shown = trace && (!only || strstr(only, d->name));
+    if (shown || !d->fn) {
         char buf[256]; int n = 0;
         int na = d->nargs < 0 ? 4 : d->nargs;
         for (int i = 0; i < na && n < 230; i++)
@@ -115,7 +118,7 @@ static uint64_t import_dispatch(uint32_t idx, uint32_t *args, struct call_out *o
     cur_ctx = saved;
     cur_out = saved_out;
     depth--;
-    if (trace) LOG("%*s-> %#llx", depth * 2 + 2, "", (unsigned long long)r);
+    if (shown) LOG("%*s-> %#llx", depth * 2 + 2, "", (unsigned long long)r);
     return r;
 }
 
@@ -340,6 +343,18 @@ static void raise_game_limits(void)
         if (q1[0] == 0x68 && v1 == 12000 && q2[0] == 0xb9 && v2 == 12000) {
             memcpy(q1 + 1, &now, 4); memcpy(q2 + 1, &now, 4);
             LOG("room for things holding a model raised from 1000 to %d", LINKS);
+        }
+    }
+    /* Files in a model archive that belong to no object type (textures and models that scripts and mods ask for
+     * by name) go into a list of 550 entries of 32 bytes ("push 550" at 0x5b8ddf, handed to the list's set-up
+     * routine at 0x5322a0, which allocates by that number). Past 550 the game warns "Too many objects without
+     * modelinfo structures" and drops the file, so whatever needed it later comes up empty. */
+    {
+        enum { FILES = 3000 };
+        uint8_t *q = P(0x5b8ddf); uint32_t v, now = FILES, dest; memcpy(&v, q + 1, 4); memcpy(&dest, q + 8, 4);
+        if (q[0] == 0x68 && v == 550 && q[7] == 0xe8 && 0x5b8ddf + 12 + dest == 0x5322a0) {
+            memcpy(q + 1, &now, 4);
+            LOG("room for archive files without an object type raised from 550 to %d", FILES);
         }
     }
 }
