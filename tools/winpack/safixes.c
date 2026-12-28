@@ -101,6 +101,10 @@ static const struct { u32 at, was, now; const char *key, *what; } limits[] = {
     /* One for every building a map file places. A map pack that places more gets no building from the full pool, and the
      * game uses the nothing it got (seen: 0x5381a5, reading 0, while loading a streamed .ipl). */
     { 0x55105e, 13000, 40000, "Buildings", "buildings" },
+    /* The list of model files in the archives that no object type names (special characters, models a script asks for by file name):
+     * 550 places, made where streaming starts. A file past the last place is left out with "Too many objects without modelinfo
+     * structures", and whatever asks for it later gets nothing. */
+    { 0x5b8ddf, 550, 3000, "ModelFilesWithoutType", "model files without an object type" },
 };
 /* The list of map pieces, objects and people whose models are drawn right now ("instances"): 1000 places, set up where streaming starts
  * ("push 12000" bytes at 0x5b8e54, 12 a place, and the same 12000 in the loop that chains them at 0x5b8eaf). When it is full the game
@@ -751,7 +755,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 11: things in view at once)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 12: model files without an object type)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
