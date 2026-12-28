@@ -43,8 +43,10 @@ struct bound { const struct import_def *def; uint32_t iat; };
 static struct bound *bound;
 static int nbound;
 
+static int quiet;                           /* --quiet: only what stops the game is printed */
 void logf_(const char *fmt, ...)
 {
+    if (quiet) return;
     va_list ap; va_start(ap, fmt);
     fputs("[sa] ", stderr); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
     va_end(ap);
@@ -311,6 +313,35 @@ static void raise_game_limits(void)
         }
     }
     widen_model_stores();
+    /* Draw lists. Each frame the game notes what is on screen in two arrays of 1000 pointers, things at 0xB75898
+     * and far-detail models at 0xB748F8, with no check; their counts sit right after the first, so the 1003rd thing
+     * on screen overwrites a count and the game writes through it (0x5534f2). A map pack with more objects in view
+     * gets there. Every use reads "[index*4 + array]", so both are moved to room of our own with 10000 places. */
+    {
+        enum { PLACES = 10000 };
+        static const uint32_t lod_at[] = { 0x5534F5, 0x553923, 0x553CB3 }, ent_at[] = { 0x553529, 0x553944, 0x553A53, 0x553B03 };
+        int ok = 1; uint32_t v;
+        for (int i = 0; i < 3; i++) { memcpy(&v, P(lod_at[i]), 4); if (v != 0xB748F8) ok = 0; }
+        for (int i = 0; i < 4; i++) { memcpy(&v, P(ent_at[i]), 4); if (v != 0xB75898) ok = 0; }
+        if (ok) {
+            uint32_t lod = G(lalloc(PLACES * 4, 1)), ent = G(lalloc(PLACES * 4, 1));
+            for (int i = 0; i < 3; i++) memcpy(P(lod_at[i]), &lod, 4);
+            for (int i = 0; i < 4; i++) memcpy(P(ent_at[i]), &ent, 4);
+            LOG("room for things drawn in one frame raised from 1000 to %d", PLACES);
+        } else LOG("room for things drawn in one frame left alone: the code is not the game's own");
+    }
+    /* Things that hold a loaded model are kept in a list of 1000 links of 12 bytes ("push 12000" at 0x5b8e54 makes
+     * it, "mov ecx, 12000" at 0x5b8eaf strings it together). When it is full the game takes the model away from the
+     * oldest entry, so with a map pack pieces of the world come and go. */
+    {
+        enum { LINKS = 6000 };
+        uint8_t *q1 = P(0x5b8e54), *q2 = P(0x5b8eaf); uint32_t v1, v2, now = LINKS * 12;
+        memcpy(&v1, q1 + 1, 4); memcpy(&v2, q2 + 1, 4);
+        if (q1[0] == 0x68 && v1 == 12000 && q2[0] == 0xb9 && v2 == 12000) {
+            memcpy(q1 + 1, &now, 4); memcpy(q2 + 1, &now, 4);
+            LOG("room for things holding a model raised from 1000 to %d", LINKS);
+        }
+    }
 }
 
 /* Model stores. Every object type a map file defines gets a record from a fixed store, one store per kind: 92 for
@@ -1013,6 +1044,8 @@ static void usage(const char *self, int code)
         "                       The game's picture is stretched to the screen.\n"
         "  -audiodevice NAME    play through the sound output whose name contains NAME instead of the\n"
         "                       system's default (SA_AUDIO_DEVICE=NAME too); an unknown name lists the outputs\n"
+        "  --quiet, -Q          print nothing but what stops the game (a crash report, a missing file);\n"
+        "                       the sound is not affected\n"
         "  -background          keep the game and its sound running while another window has focus;\n"
         "                       keyboard and mouse do not reach the game meanwhile (SA_BACKGROUND=1 too)\n"
         "  -exclusive           fullscreen that switches the screen to the game's resolution, as old\n"
@@ -1082,6 +1115,7 @@ int main(int argc, char **argv)
         else if (!strcmp(o, "exclusive")) opt.fullscreen = 2;
         else if (!strcmp(o, "windowed")) opt.fullscreen = 0;
         else if (!strcmp(o, "background")) opt.background = 1;
+        else if (!strcmp(o, "quiet") || !strcmp(o, "Q")) { quiet = 1; setenv("DXVK_LOG_LEVEL", "none", 0); }
         else if (!strcmp(o, "audiodevice") && i + 1 < argc) opt.audio_device = argv[++i];
         else if (!strcmp(o, "opengl")) opt.opengl = 1;
         else if (!strcmp(o, "vulkan")) opt.opengl = 0;
