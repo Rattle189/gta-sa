@@ -300,6 +300,13 @@ int main(void)
             check(on_fault(li) == 0 && lc[0xB8 / 4] == 0x4057fb, "ImVehFt: other bytes around it (another build) are left alone");
             lr[3] = 0x405804; lc[0xB8 / 4] = 0x405804; lc[0xA0 / 4] = 0; *AT(0x4057f8) = 0x88;
             check(on_fault(li) == -1 && lc[0xB8 / 4] == 0x405848, "ImVehFt: the second place");
+            {   static const u8 rs[] = { 0x8b,0x45,0xf8, 0x80,0x78,0x20,0x00, 0x0f,0x84,0x9d,0x00,0x00,0x00 };
+                memcpy(AT(0x407983), rs, sizeof rs); lr[3] = 0x407986; lr[6] = 0x20; lc[0xB8 / 4] = 0x407986; lc[0xB0 / 4] = 0;
+                check(on_fault(li) == -1 && lc[0xB8 / 4] == 0x407a2d && strstr(logged, "ImVehFt: it had no record for the vehicle") != 0, "ImVehFt: the missing vehicle record takes the flag-off way");
+                lc[0xB8 / 4] = 0x407986; lc[0xB0 / 4] = 0x5000;
+                check(on_fault(li) == 0 && lc[0xB8 / 4] == 0x407986, "ImVehFt: a real record there is left alone");
+                memset(AT(0x407983), 0xCC, sizeof rs);
+            }
             memset(AT(0x4057f5), 0xCC, sizeof sig); memset(AT(0x405848), 0xCC, sizeof nx); crash_seen = seen;
         }
         u32 cpp[20] = { 0xE06D7363u }; u32 *info2[2] = { cpp, ctx }; int before = crash_seen;

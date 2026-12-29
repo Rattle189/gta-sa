@@ -42,7 +42,9 @@ What it does, each with its own line in safixes.ini:
     restarts and loses its equaliser, and a station picked in the menu starts there, not after leaving it.
   - ImVehFt 2.1.1 and sirens: a vehicle whose model lacks the "light_em" parts that ImVehFt's .eml file lists for it
     (the game's own model, or an HD replacement) crashed the game at ImVehFt.asi+0x57fb when its siren came on.
-    Those lights are now left out and the game goes on. Nothing happens without ImVehFt or with another build of it.
+    Those lights are now left out and the game goes on. Its second crash, at ImVehFt.asi+0x7986 when a car is blown
+    up while another is being built (missions do that), is stepped over the same way. Nothing happens without
+    ImVehFt or with another build of it.
   - Traffic variety: the more cars of one model are on the road, the less likely the next one is the same.
 
 It checks the game's code before every change. Where another mod (a limit adjuster, SilentPatch, a streaming fix) or

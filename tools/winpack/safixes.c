@@ -691,11 +691,32 @@ static int imvehft_light_guard(const u32 *rec, u32 *ctx)
                                "Those lights are left out instead of crashing the game; removing that model's .eml from ImVehFt\\eml stops this message", 0); }
     return 1;
 }
+/* The same build, its routine for each material of a vehicle being prepared for drawing (+0x76f0). It works out the address of its own
+ * record for "the vehicle now being drawn", which it noted earlier, and at +0x7986 reads a flag in it. When that vehicle is gone by then
+ * (blown up and removed while another one is being built, as a mission does) the record's address comes out as null. The flag only chooses
+ * extra treatment for certain materials: take the "flag is off" way, which is where the instruction's own branch leads. As in gta_sa-linux. */
+static int imvehft_record_guard(const u32 *rec, u32 *ctx)
+{
+    static const u8 sig[] = { 0x8b,0x45,0xf8, 0x80,0x78,0x20,0x00, 0x0f,0x84,0x9d,0x00,0x00,0x00 };
+    static int told;
+    u8 *c = (u8 *)ctx;
+    u32 ip = rec[3], off = ip & 0xffff, base = ip - off, eax, q[7];
+    if (rec[0] != 0xC0000005u || !ctx || off != 0x7986) return 0;
+    memcpy(&eax, c + 0xB0, 4);
+    if (eax != 0) return 0;
+    if (VirtualQuery(AT(ip), q, 28) < 28 || q[4] != 0x1000 || q[6] != 0x1000000 || q[1] != base || q[0] + q[3] < base + 0x7a30) return 0;
+    for (u32 i = 0; i < sizeof sig; i++) if (*AT(base + 0x7983 + i) != sig[i]) return 0;
+    u32 to = base + 0x7a2d;
+    memcpy(c + 0xB8, &to, 4);
+    if (!told) { told = 1; say("ImVehFt: it had no record for the vehicle it believed was being drawn (that vehicle is gone); its extra material treatment "
+                               "is left out for this one instead of crashing the game", 0); }
+    return 1;
+}
 static int __stdcall on_fault(u32 **info)
 {
     const u32 *rec = info[0], *ctx = info[1];
     u32 code = rec[0];
-    if (lights_on && imvehft_light_guard(rec, info[1])) return -1;   /* -1: go on where the registers now point */
+    if (lights_on && (imvehft_light_guard(rec, info[1]) || imvehft_record_guard(rec, info[1]))) return -1;   /* -1: go on where the registers now point */
     if (!recorder_on) return 0;
     const char *kind = code == 0xC0000005u ? "bad memory access" : code == 0xC00000FDu ? "stack ran out" : code == 0xC000001Du ? "bad instruction" :
                        code == 0xC0000094u ? "division by zero" : code == 0xC0000096u ? "instruction not allowed" : code == 0xC0000006u ? "a file's page could not be read" :
@@ -765,13 +786,13 @@ static void record_crashes(void)
     recorder_on = setting("log", "Crashes", 1) != 0;
     lights_on = setting("imvehft", "LightGuard", 1) != 0;
     if (!recorder_on) say("crash recorder off (safixes.ini)", 0);
-    if (!lights_on) say("ImVehFt: light guard off (safixes.ini)", 0);
+    if (!lights_on) say("ImVehFt: guards off (safixes.ini)", 0);
     if (!recorder_on && !lights_on) return;
     /* looked up by name, so that a system without it still loads the plugin */
     u32 (__stdcall *add)(u32, void *) = (u32 (__stdcall *)(u32, void *))(uptr)GetProcAddress(GetModuleHandleA("kernel32.dll"), "AddVectoredExceptionHandler");
     if (add && add(1, (void *)on_fault)) {
         if (recorder_on) say("crash recorder on (a fault is written here, then passed on unchanged)", 0);
-        if (lights_on) say("ImVehFt: light guard on (a siren light whose model part is missing is left out instead of crashing; it acts only on ImVehFt 2.1.1's own code)", 0);
+        if (lights_on) say("ImVehFt: guards on (a siren light whose model part is missing, and a vehicle that is gone while its materials are prepared, no longer crash; they act only on ImVehFt 2.1.1's own code)", 0);
     }
     else say("crash recorder and ImVehFt light guard off: this system does not offer the handler", 0);
 }
@@ -789,7 +810,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 13: ImVehFt siren lights)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 14: ImVehFt and a vehicle that is gone)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
