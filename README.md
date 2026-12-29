@@ -338,6 +338,11 @@ same rule; without that, a retune under way when the menu opened never ended and
 "OK" screen for one, could not be left. Single player is unchanged. `SA_STOCK_RADIO=1` keeps the game's own
 checks.
 
+**Car door crash after long play.** The game's routine for where a ped stands to open a car door
+knows five door numbers. Given any other, it used a leftover value from the stack as the door and
+read far outside the vehicle's door table, a rare crash at `0x6E3D17`. An unknown door now counts as
+the front door. `SA_STOCK_BUGS=1` keeps the game's own code.
+
 **Game limits.** Several fixed-size pools are raised at start (see [Tuning](#tuning)), enough for
 heavier mod sets and for Proper Shaders not to ask for a limit adjuster. `SA_STOCK_LIMITS=1` keeps
 the game's own sizes.

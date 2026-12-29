@@ -261,6 +261,21 @@ static void radio_menu_guard(void)
     }
     if (done) LOG("radio: an open menu counts as a pause (%d of 4 checks), so the audio settings keep and change the station as in a paused game", done);
 }
+/* Fixes for faults in the game's own code, the same on every system. SA_STOCK_BUGS=1 leaves them in. */
+static void game_bug_fixes(void)
+{
+    if (image_base != 0x400000 || image_size < 0x300000 || getenv("SA_STOCK_BUGS")) return;
+    /* 0x64e7d1, "where does a ped stand to open this car door?": the routine knows doors 8, 9, 10, 11 and 18. For any
+     * other number (-1 arrives from the code that moves a ped out of a collision) it takes the door's index from a
+     * stack slot that was never written, a leftover float, and reads the vehicle's door table far out of range: a
+     * crash at 0x6e3d17 after hours of play. Use index 0, the front door, instead: "mov eax,[esp+0x48]" -> "xor eax,eax". */
+    static const uint8_t was[8] = { 0x8b,0x44,0x24,0x48, 0x0f,0xb6,0x89,0xde };
+    uint8_t *q = P(0x64e7d1);
+    if (!memcmp(q, was, sizeof was)) {
+        q[0] = 0x33; q[1] = 0xc0; q[2] = 0x90; q[3] = 0x90;
+        LOG("game fix: an unknown car door number no longer reads a stray value as the door (crash at 0x6e3d17)");
+    }
+}
 static void widen_model_stores(void);
 static void raise_game_limits(void)
 {
@@ -915,7 +930,7 @@ const char *loader_cmdline(void) { return guest_cmdline; }
 static void start_guest(void *unused)
 {
     for (uint32_t c = main_tls_callbacks; c && *(uint32_t *)P(c); c += 4) guest_call(*(uint32_t *)P(c), 3, image_base, 1, 0);
-    if (!plain_program) { raise_game_limits(); radio_menu_guard(); module_load_plugins(); }
+    if (!plain_program) { raise_game_limits(); radio_menu_guard(); game_bug_fixes(); module_load_plugins(); }
     loader_fault_entry();                     /* made now, so that nothing has to be set up while handling a crash */
     LOG("entering guest entry point %#x in 32-bit mode", entry_point);
     uint64_t r = guest_call(entry_point, 0);
