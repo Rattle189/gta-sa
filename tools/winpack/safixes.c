@@ -797,6 +797,21 @@ static void record_crashes(void)
     else say("crash recorder and ImVehFt light guard off: this system does not offer the handler", 0);
 }
 
+/* ---- a door the game does not know ------------------------------------------------------------------
+ * The routine that works out where a ped stands at a car's door (0x64e740) turns the door's number into 0, 1 or 2 for the car's table of
+ * door positions: 8 and 10 give 0, 9 and 11 give 1, 18 gives 2. For any other number ("mov eax,[esp+0x48]" at 0x64e7d1) it takes whatever
+ * lies in a slot it has just filled with a distance from the car's handling data, a decimal number such as 0.36, and uses those bits as
+ * the index: a read a billion entries past the table (seen: gta_sa.exe+0x2e3d17 reading 0xf165a518, door -1, after hours of co-op).
+ * Such a door gets entry 0, the driver's side, which is what the game itself reads when that distance happens to be zero. */
+static void door_guard(void)
+{
+    static const u8 was[] = { 0x8b, 0x44, 0x24, 0x48, 0x0f, 0xb6, 0x89, 0xde }, now[] = { 0x33, 0xc0, 0x90, 0x90 };
+    if (!setting("doors", "UnknownDoorGuard", 1)) { say("doors: guard for an unknown door number off (safixes.ini)", 0); return; }
+    for (u32 i = 0; i < sizeof was; i++) if (*AT(0x64e7d1 + i) != was[i]) { say("doors: guard left out: the game's own code is not there (another mod changed it, or this is not 1.0 US)", 0); return; }
+    say(poke(0x64e7d1, now, 4) ? "doors: a door number the game does not know now uses the driver's side position instead of a wild read"
+                               : "doors: guard NOT set: Windows refused the write", 0);
+}
+
 /* ---- start ------------------------------------------------------------------------------------ */
 int __stdcall DllMain(u32 self, u32 reason, void *reserved)
 {
@@ -810,7 +825,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 14: ImVehFt and a vehicle that is gone)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 15: a door the game does not know)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
@@ -839,6 +854,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
     raise_references();
     raise_streaming();
     radio_menu_guard();
+    door_guard();
     take_hud_call(exe, exe_end);
     say("done", 0);
     return 1;

@@ -45,6 +45,8 @@ What it does, each with its own line in safixes.ini:
     Those lights are now left out and the game goes on. Its second crash, at ImVehFt.asi+0x7986 when a car is blown
     up while another is being built (missions do that), is stepped over the same way. Nothing happens without
     ImVehFt or with another build of it.
+  - A car door the game does not know: asked where a ped stands at door number -1 (seen after hours of co-op), the
+    game read far outside its table and crashed at gta_sa.exe+0x2e3d17. Such a door now uses the driver's side.
   - Traffic variety: the more cars of one model are on the road, the less likely the next one is the same.
 
 It checks the game's code before every change. Where another mod (a limit adjuster, SilentPatch, a streaming fix) or

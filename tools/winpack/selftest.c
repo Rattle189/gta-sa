@@ -89,6 +89,7 @@ static void fresh_game(int flag)
     W(0x400000, 'M', 'Z'); w32(0x40003c, 0x80); w32(0x400080, 0x4550); w32(0x4000d0, 0x900000); *(u16 *)AT(0x400096) = (u16)(0x10f | (flag ? 0x20 : 0));
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) { *AT(limits[i].at) = 0x68; w32(limits[i].at + 1, limits[i].was); }
     W(0x5b8fe3, 0x6a, 50);
+    W(0x64e7d1, 0x8b, 0x44, 0x24, 0x48, 0x0f, 0xb6, 0x89, 0xde);
     { static const u32 l[] = { 0x5534f5, 0x553923, 0x553cb3 }, e[] = { 0x553529, 0x553944, 0x553a53, 0x553b03 }; for (int i = 0; i < 3; i++) w32(l[i], 0xB748F8); for (int i = 0; i < 4; i++) w32(e[i], 0xB75898); w32(0xB76844, 0); w32(0xB76840, 0); }
     W(0x5b8e54, 0x68); w32(0x5b8e55, 12000); W(0x5b8eaf, 0xb9); w32(0x5b8eb0, 12000); w32(0x9654F8, 0x9654FC);
     for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) {     /* each store's hand-out routine, its count at zero and its records as the game makes them */
@@ -127,6 +128,7 @@ int main(void)
     fresh_game(0); run("stock exe, 2 GB");
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) check(*AT(limits[i].at) == 0x68 && rd32(limits[i].at + 1) == limits[i].now, limits[i].what);
     check(AT(0x5b8fe3)[0] == 0x6a && AT(0x5b8fe3)[1] == 127, "vehicle structures");
+    check(rd32(0x64e7d1) == 0x9090c033 && *AT(0x64e7d5) == 0x0f && strstr(logged, "doors: a door number the game does not know") != 0, "doors: the unknown door takes entry 0");
     check(rd32(0x5534f5) != 0xB748F8 && rd32(0x5534f5) == rd32(0x553923) && rd32(0x553923) == rd32(0x553cb3) && rd32(0x553529) == rd32(0x553b03) && rd32(0x553944) == rd32(0x553a53)
           && rd32(0x553529) - rd32(0x5534f5) >= 40000 && strstr(logged, "things in view at once raised from 1000 to 10000") != 0, "things in view: both lists moved, every use");
     check(rd32(0x5b8e55) == 72000 && rd32(0x5b8eb0) == 72000 && strstr(logged, "models drawn at once raised from 1000 to 6000") != 0, "models drawn at once: both sizes");
@@ -216,7 +218,7 @@ int main(void)
 
     fresh_game(0);
     for (u32 i = 0; i < sizeof limits / sizeof limits[0]; i++) set(limits[i].key, 0);
-    set("VehicleStructures", 0); set("DrawnAtOnce", 0); set("VisibleAtOnce", 0); set("EntityReferences", 0); for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) set(stores[i].key, 0); set("MemoryMB", 0); set("MenuCountsAsPause", 0); set("Variety", 0); set("LowSpaceFreeMB", 0);
+    set("VehicleStructures", 0); set("DrawnAtOnce", 0); set("VisibleAtOnce", 0); set("UnknownDoorGuard", 0); set("EntityReferences", 0); for (u32 i = 0; i < sizeof stores / sizeof stores[0]; i++) set(stores[i].key, 0); set("MemoryMB", 0); set("MenuCountsAsPause", 0); set("Variety", 0); set("LowSpaceFreeMB", 0);
     {   static u8 before[0x900000]; memcpy(before, AT(0x400000), sizeof before);
         run("everything switched off in safixes.ini");
         check(!memcmp(before, AT(0x400000), sizeof before), "nothing changed when everything is off");
