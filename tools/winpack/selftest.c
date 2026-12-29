@@ -288,6 +288,27 @@ int main(void)
         check(strstr(logged, "CRASH: bad memory access (0xc0000005) at gta_sa.exe+0x000c5a3d, writing 0x00000008, thread 4242") != 0, "recorder: what and where");
         check(strstr(logged, "eax 0x11111111") != 0 && strstr(logged, "esp 0x00b00000") != 0, "recorder: registers");
         check(strstr(logged, "called from gta_sa.exe+0x0013bf10, gta_sa.exe+0x00348da5\r\n") != 0, "recorder: only code addresses in the trail");
+        {   /* ImVehFt's siren-light fault: stepped over only at its two places, with a null pointer, and with ImVehFt 2.1.1's bytes around */
+            static const u8 sig[] = { 0x8b,0x50,0x0c, 0x88,0x58,0x08, 0x8a,0x52,0x02, 0x88,0x50,0x09, 0x8b,0x70,0x0c, 0x38,0x5e,0x03 }, nx[] = { 0x8b,0x15,1,2,3,4,0x33,0xdb,0x42 };
+            u32 lr[20] = { 0xC0000005u, 0, 0, 0x4057fb, 2, 0, 2 }, lc[60]; u32 *li[2] = { lr, lc }; int seen = crash_seen;
+            memset(lc, 0, sizeof lc); lc[0xC4 / 4] = 0xB00000; lc[0xA0 / 4] = 0x1234; lc[0xB8 / 4] = 0x4057fb;
+            memcpy(AT(0x4057f5), sig, sizeof sig); memcpy(AT(0x405848), nx, sizeof nx);
+            check(on_fault(li) == -1 && lc[0xB8 / 4] == 0x405848 && crash_seen == seen && strstr(logged, "ImVehFt: a vehicle with its siren on") != 0, "ImVehFt: the missing light is stepped over, and it is not a crash record");
+            lc[0xB8 / 4] = 0x4057fb; lc[0xA8 / 4] = 0x777;
+            check(on_fault(li) == 0 && lc[0xB8 / 4] == 0x4057fb, "ImVehFt: a real pointer there is not ours to step over");
+            lc[0xA8 / 4] = 0; *AT(0x4057f8) = 0x90;
+            check(on_fault(li) == 0 && lc[0xB8 / 4] == 0x4057fb, "ImVehFt: other bytes around it (another build) are left alone");
+            lr[3] = 0x405804; lc[0xB8 / 4] = 0x405804; lc[0xA0 / 4] = 0; *AT(0x4057f8) = 0x88;
+            check(on_fault(li) == -1 && lc[0xB8 / 4] == 0x405848, "ImVehFt: the second place");
+            {   static const u8 rs[] = { 0x8b,0x45,0xf8, 0x80,0x78,0x20,0x00, 0x0f,0x84,0x9d,0x00,0x00,0x00 };
+                memcpy(AT(0x407983), rs, sizeof rs); lr[3] = 0x407986; lr[6] = 0x20; lc[0xB8 / 4] = 0x407986; lc[0xB0 / 4] = 0;
+                check(on_fault(li) == -1 && lc[0xB8 / 4] == 0x407a2d && strstr(logged, "ImVehFt: it had no record for the vehicle") != 0, "ImVehFt: the missing vehicle record takes the flag-off way");
+                lc[0xB8 / 4] = 0x407986; lc[0xB0 / 4] = 0x5000;
+                check(on_fault(li) == 0 && lc[0xB8 / 4] == 0x407986, "ImVehFt: a real record there is left alone");
+                memset(AT(0x407983), 0xCC, sizeof rs);
+            }
+            memset(AT(0x4057f5), 0xCC, sizeof sig); memset(AT(0x405848), 0xCC, sizeof nx); crash_seen = seen;
+        }
         u32 cpp[20] = { 0xE06D7363u }; u32 *info2[2] = { cpp, ctx }; int before = crash_seen;
         check(on_fault(info2) == 0 && crash_seen == before, "recorder: a C++ exception is not a crash");
         for (int i = 0; i < 20; i++) on_fault(info);

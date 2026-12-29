@@ -101,6 +101,10 @@ static const struct { u32 at, was, now; const char *key, *what; } limits[] = {
     /* One for every building a map file places. A map pack that places more gets no building from the full pool, and the
      * game uses the nothing it got (seen: 0x5381a5, reading 0, while loading a streamed .ipl). */
     { 0x55105e, 13000, 40000, "Buildings", "buildings" },
+    /* The list of model files in the archives that no object type names (special characters, models a script asks for by file name):
+     * 550 places, made where streaming starts. A file past the last place is left out with "Too many objects without modelinfo
+     * structures", and whatever asks for it later gets nothing. */
+    { 0x5b8ddf, 550, 3000, "ModelFilesWithoutType", "model files without an object type" },
 };
 /* The list of map pieces, objects and people whose models are drawn right now ("instances"): 1000 places, set up where streaming starts
  * ("push 12000" bytes at 0x5b8e54, 12 a place, and the same 12000 in the loop that chains them at 0x5b8eaf). When it is full the game
@@ -662,10 +666,58 @@ static void disk_compare(u32 va, u32 len)
     }
 }
 static u32 near[3], model_table;
+/* ImVehFt 2.1.1 (the build whose emergency-light loop is at +0x57d3): its .eml files list the flashing lights of a model, and it expects
+ * that model to carry a "light_em" part for every one of them, as the vehicle models made for the mod do. For any other model of that id
+ * (the game's own, or an HD replacement) the entries keep a null pointer, and the loop reads through it as soon as such a vehicle's siren
+ * is on: ImVehFt.asi+0x57fb reading 2, or +0x5804. That one light is left out and the loop goes on with the next. The same guard as in
+ * gta_sa-linux, with the same check of the bytes around it. Returns 1 when the fault was this one and has been dealt with. */
+static int lights_on, recorder_on;
+static int imvehft_light_guard(const u32 *rec, u32 *ctx)
+{
+    static const u8 sig[] = { 0x8b,0x50,0x0c, 0x88,0x58,0x08, 0x8a,0x52,0x02, 0x88,0x50,0x09, 0x8b,0x70,0x0c, 0x38,0x5e,0x03 };
+    static int told;
+    u8 *c = (u8 *)ctx;
+    u32 ip = rec[3], off = ip & 0xffff, base = ip - off, edx, esi, q[7];
+    if (rec[0] != 0xC0000005u || !ctx || (off != 0x57fb && off != 0x5804)) return 0;
+    memcpy(&edx, c + 0xA8, 4); memcpy(&esi, c + 0xA0, 4);
+    if (off == 0x57fb ? edx != 0 : esi != 0) return 0;
+    if (VirtualQuery(AT(ip), q, 28) < 28 || q[4] != 0x1000 || q[6] != 0x1000000 || q[1] != base || q[0] + q[3] < base + 0x5858) return 0;   /* code of a module that starts there */
+    for (u32 i = 0; i < sizeof sig; i++) if (*AT(base + 0x57f5 + i) != sig[i]) return 0;
+    const u8 *next = AT(base + 0x5848);
+    if (next[0] != 0x8b || next[1] != 0x15 || next[6] != 0x33 || next[7] != 0xdb || next[8] != 0x42) return 0;
+    u32 to = base + 0x5848;                                  /* "mov edx, [light counter] / xor ebx, ebx / inc edx": on to the next light */
+    memcpy(c + 0xB8, &to, 4);
+    if (!told) { told = 1; say("ImVehFt: a vehicle with its siren on has no \"light_em\" parts for the lights its .eml file lists (the model is not one made for ImVehFt). "
+                               "Those lights are left out instead of crashing the game; removing that model's .eml from ImVehFt\\eml stops this message", 0); }
+    return 1;
+}
+/* The same build, its routine for each material of a vehicle being prepared for drawing (+0x76f0). It works out the address of its own
+ * record for "the vehicle now being drawn", which it noted earlier, and at +0x7986 reads a flag in it. When that vehicle is gone by then
+ * (blown up and removed while another one is being built, as a mission does) the record's address comes out as null. The flag only chooses
+ * extra treatment for certain materials: take the "flag is off" way, which is where the instruction's own branch leads. As in gta_sa-linux. */
+static int imvehft_record_guard(const u32 *rec, u32 *ctx)
+{
+    static const u8 sig[] = { 0x8b,0x45,0xf8, 0x80,0x78,0x20,0x00, 0x0f,0x84,0x9d,0x00,0x00,0x00 };
+    static int told;
+    u8 *c = (u8 *)ctx;
+    u32 ip = rec[3], off = ip & 0xffff, base = ip - off, eax, q[7];
+    if (rec[0] != 0xC0000005u || !ctx || off != 0x7986) return 0;
+    memcpy(&eax, c + 0xB0, 4);
+    if (eax != 0) return 0;
+    if (VirtualQuery(AT(ip), q, 28) < 28 || q[4] != 0x1000 || q[6] != 0x1000000 || q[1] != base || q[0] + q[3] < base + 0x7a30) return 0;
+    for (u32 i = 0; i < sizeof sig; i++) if (*AT(base + 0x7983 + i) != sig[i]) return 0;
+    u32 to = base + 0x7a2d;
+    memcpy(c + 0xB8, &to, 4);
+    if (!told) { told = 1; say("ImVehFt: it had no record for the vehicle it believed was being drawn (that vehicle is gone); its extra material treatment "
+                               "is left out for this one instead of crashing the game", 0); }
+    return 1;
+}
 static int __stdcall on_fault(u32 **info)
 {
     const u32 *rec = info[0], *ctx = info[1];
     u32 code = rec[0];
+    if (lights_on && (imvehft_light_guard(rec, info[1]) || imvehft_record_guard(rec, info[1]))) return -1;   /* -1: go on where the registers now point */
+    if (!recorder_on) return 0;
     const char *kind = code == 0xC0000005u ? "bad memory access" : code == 0xC00000FDu ? "stack ran out" : code == 0xC000001Du ? "bad instruction" :
                        code == 0xC0000094u ? "division by zero" : code == 0xC0000096u ? "instruction not allowed" : code == 0xC0000006u ? "a file's page could not be read" :
                        code == 0xC0000409u ? "stack check failed" : code == 0xC0000374u ? "heap damaged" : 0;
@@ -731,11 +783,18 @@ static int __stdcall on_fault(u32 **info)
 }
 static void record_crashes(void)
 {
-    if (!setting("log", "Crashes", 1)) { say("crash recorder off (safixes.ini)", 0); return; }
+    recorder_on = setting("log", "Crashes", 1) != 0;
+    lights_on = setting("imvehft", "LightGuard", 1) != 0;
+    if (!recorder_on) say("crash recorder off (safixes.ini)", 0);
+    if (!lights_on) say("ImVehFt: guards off (safixes.ini)", 0);
+    if (!recorder_on && !lights_on) return;
     /* looked up by name, so that a system without it still loads the plugin */
     u32 (__stdcall *add)(u32, void *) = (u32 (__stdcall *)(u32, void *))(uptr)GetProcAddress(GetModuleHandleA("kernel32.dll"), "AddVectoredExceptionHandler");
-    if (add && add(1, (void *)on_fault)) say("crash recorder on (a fault is written here, then passed on unchanged)", 0);
-    else say("crash recorder off: this system does not offer it", 0);
+    if (add && add(1, (void *)on_fault)) {
+        if (recorder_on) say("crash recorder on (a fault is written here, then passed on unchanged)", 0);
+        if (lights_on) say("ImVehFt: guards on (a siren light whose model part is missing, and a vehicle that is gone while its materials are prepared, no longer crash; they act only on ImVehFt 2.1.1's own code)", 0);
+    }
+    else say("crash recorder and ImVehFt light guard off: this system does not offer the handler", 0);
 }
 
 /* ---- start ------------------------------------------------------------------------------------ */
@@ -751,7 +810,7 @@ int __stdcall DllMain(u32 self, u32 reason, void *reserved)
         if (len && dir[len - 1] == '.') { dir_len = len; memcpy(ini, dir, len); memcpy(ini + len, "ini", 4); }
     }
     cfg_log = setting("log", "Write", 1);
-    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 11: things in view at once)", 1);
+    say("safixes: gta_sa-linux's fixes for San Andreas 1.0 US on Windows (build 14: ImVehFt and a vehicle that is gone)", 1);
 
     u32 exe = GetModuleHandleA(0);
     if (exe != 0x400000 || *(u16 *)AT(exe) != 0x5a4d || rd32(exe + rd32(exe + 0x3c)) != 0x4550 || rd32(exe + rd32(exe + 0x3c) + 0x50) < 0x800000) {
