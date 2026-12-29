@@ -168,6 +168,18 @@ static void scripted_keys(void)
         script = strchr(script, ','); if (script) script++;
         return;
     }
+    if (vk == 1002) {                        /* testing: the mouse moves to (518, 533), or to (hold, second number) */
+        SDL_Event ev = { 0 }; ev.type = SDL_EVENT_MOUSE_MOTION; ev.motion.windowID = SDL_GetWindowID(win(h)->sdl);
+        ev.motion.x = hold == 80 ? 518 : (float)hold; ev.motion.y = vk2 ? (float)vk2 : 533; ev.motion.xrel = 3; ev.motion.yrel = 2; SDL_PushEvent(&ev);
+        script = strchr(script, ','); if (script) script++;
+        return;
+    }
+    if (vk == 1003 || vk == 1004) {          /* testing: the left button goes down (1003) or up (1004) at (518, 533) */
+        SDL_Event ev = { 0 }; ev.type = vk == 1003 ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP; ev.button.windowID = SDL_GetWindowID(win(h)->sdl);
+        ev.button.button = 1; ev.button.down = vk == 1003; ev.button.clicks = 1; ev.button.x = 518; ev.button.y = 533; SDL_PushEvent(&ev);
+        script = strchr(script, ','); if (script) script++;
+        return;
+    }
     ext = ((vk >= 0x21 && vk <= 0x28) || vk == 0x2d || vk == 0x2e) ? 0x1000000 : 0;
     key_down[vk & 0xff] = 1;
     post(h, WM_KEYDOWN, vk, 1 | ext); release_vk = vk; release_at = now + hold;

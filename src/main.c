@@ -96,6 +96,15 @@ static uint64_t import_dispatch(uint32_t idx, uint32_t *args, struct call_out *o
     cur_out = out;
     const struct import_def *d = bound[idx].def;
     *pop = d->nargs < 0 ? 0 : d->nargs * 4;
+    /* SA_WATCH=c920d0: say when that word of the game's memory changes, and between which two calls it happened */
+    static uint32_t watch_at, watch_was; static int watch_read; static const struct import_def *watch_prev; static uint32_t watch_prev_ret;
+    if (!watch_read) { const char *w = getenv("SA_WATCH"); watch_read = 1; if (w) { watch_at = (uint32_t)strtoul(w, NULL, 16); watch_was = *(uint32_t *)P(watch_at); } }
+    if (watch_at) {
+        uint32_t v = *(uint32_t *)P(watch_at);
+        if (v != watch_was) { LOG("WATCH %#x: %#x -> %#x, between %s (from %#x) and %s (from %#x)", watch_at, watch_was, v,
+                                  watch_prev ? watch_prev->name : "start", watch_prev_ret, d->name, args[-1]); watch_was = v; }
+        watch_prev = d; watch_prev_ret = args[-1];
+    }
     static const char *only; static int only_read;        /* SA_TRACE_ONLY=ReadFile,CloseHandle narrows SA_TRACE to those names */
     if (!only_read) { only = getenv("SA_TRACE_ONLY"); only_read = 1; }
     int shown = trace && (!only || strstr(only, d->name));
@@ -829,9 +838,34 @@ static int imvehft_light_guard(greg_t *g)
     }
     return 1;
 }
+/* The same build, its routine for each material of a vehicle being prepared for drawing (+0x76f0). It works out the
+ * address of its own record for "the vehicle now being drawn", which it noted earlier, and at +0x7986 reads a flag in
+ * it. When that vehicle is gone by then (blown up and removed, while another one is being built, as a mission does)
+ * the record's address comes out as null. The flag only chooses extra treatment for certain materials: take the
+ * "flag is off" way, which is where the instruction's own branch leads. */
+static int imvehft_record_guard(greg_t *g)
+{
+    static const uint8_t sig[] = { 0x8b,0x45,0xf8, 0x80,0x78,0x20,0x00, 0x0f,0x84,0x9d,0x00,0x00,0x00 };
+    static int told;
+    uint32_t ip = (uint32_t)g[REG_RIP], off = ip & 0xffff, base = ip - off;
+    if ((g[REG_CSGSFS] & 0xffff) != 0x23 || off != 0x7986 || g[REG_RAX] != 0) return 0;
+    const uint8_t *q = P(base + 0x7983);
+    for (unsigned i = 0; i < sizeof sig; i++) if (q[i] != sig[i]) return 0;
+    g[REG_RIP] = base + 0x7a2d;
+    if (!told) {
+        static const char msg[] = "[sa] ImVehFt: it had no record for the vehicle it believed was being drawn (that vehicle is gone); "
+            "its extra material treatment is left out for this one instead of stopping the game.\n";
+        told = 1;
+        long r;
+        __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_write), "D"(2L), "S"(msg), "d"((long)(sizeof msg - 1)) : "rcx", "r11", "memory");
+        (void)r;
+    }
+    return 1;
+}
 static void on_fault(int sig, siginfo_t *si, void *uc_)
 {
     if (sig == SIGSEGV && imvehft_light_guard(((ucontext_t *)uc_)->uc_mcontext.gregs)) return;
+    if (sig == SIGSEGV && imvehft_record_guard(((ucontext_t *)uc_)->uc_mcontext.gregs)) return;
     /* FS may still be the guest selector, whose base is the TEB: restore the host TLS base first. */
     unsigned sel; uint64_t hostfs;
     __asm__ volatile("mov %%fs, %0" : "=r"(sel));
